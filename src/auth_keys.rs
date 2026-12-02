@@ -149,20 +149,31 @@ pub fn parse_authorized_keys(filename: &str) -> Result<Vec<AuthorizedKey>, ErrTy
     parse_content_of_authorized_keys(&content)
 }
 
-pub fn parse_user_authorized_keys(username: &str) -> Result<Vec<AuthorizedKey>, ErrType> {
-    let mut prefix = format!("/home/{}",username);
-    // Gets user's $HOME to search for authorized_keys
-    let _ = Passwd::from_name(username).map(|opt_passwd| {
-        opt_passwd.map(|passwd| {
-            prefix = passwd.dir;
-            debug!("Got home dir of user {}: {}", username, prefix);
+/// Home directory of `username` from the user database, or `/home/<username>` when the user
+/// cannot be looked up.
+fn home_dir(username: &str) -> String {
+    Passwd::from_name(username)
+        .ok()
+        .flatten()
+        .map(|passwd| {
+            debug!("Got home dir of user {}: {}", username, passwd.dir);
+            passwd.dir
         })
-    });
-    debug!("Searching for authorized_keys in {}", prefix);
-    let path: PathBuf = [prefix.as_str(), ".ssh", "authorized_keys"]
-        .iter()
-        .collect();
+        .unwrap_or_else(|| format!("/home/{}", username))
+}
+
+/// Reads `<home>/.ssh/authorized_keys`.
+///
+/// Kept separate from `parse_user_authorized_keys` so tests can point it at a temporary
+/// directory instead of the home directory of the user running the tests.
+pub fn parse_authorized_keys_in_home(home: &str) -> Result<Vec<AuthorizedKey>, ErrType> {
+    debug!("Searching for authorized_keys in {}", home);
+    let path: PathBuf = [home, ".ssh", "authorized_keys"].iter().collect();
     parse_authorized_keys(path.to_str().ok_or(RsshErr::GetHomeErr)?)
+}
+
+pub fn parse_user_authorized_keys(username: &str) -> Result<Vec<AuthorizedKey>, ErrType> {
+    parse_authorized_keys_in_home(&home_dir(username))
 }
 
 pub fn run_authorized_keys_cmd(auth_key_cmd: &str, auth_user: &str, run_user: &str) -> Result<String, ErrType> {
@@ -287,6 +298,29 @@ fn test_parse_authorized_keys() {
     );
     fs::write(path, content).unwrap();
     assert_eq!(parse_authorized_keys(path).unwrap().len(), 5);
+}
+
+#[test]
+fn test_parse_authorized_keys_in_home() {
+    let home = std::env::temp_dir().join(format!("pam_rssh_home_{}", std::process::id()));
+    let ssh_dir = home.join(".ssh");
+    fs::create_dir_all(&ssh_dir).unwrap();
+    let content = concat!(
+        "no-touch-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIBRogHNAvK4P9f8EKulnxrF8SfKIdqNrIleHdj0wvAU5AAAADXNzaDpUb3VjaE9ubHk=\n",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUV\n",
+    );
+    fs::write(ssh_dir.join("authorized_keys"), content).unwrap();
+    let keys = parse_authorized_keys_in_home(home.to_str().unwrap()).unwrap();
+    assert_eq!(keys.len(), 2);
+    assert!(keys[0].no_touch_required);
+    assert!(!keys[1].no_touch_required);
+    fs::remove_dir_all(&home).ok();
+}
+
+#[test]
+fn test_parse_user_authorized_keys_unknown_user() {
+    // Unknown users fall back to /home/<name>, which has no authorized_keys file here.
+    assert!(parse_user_authorized_keys("pam-rssh-no-such-user").is_err());
 }
 
 #[test]

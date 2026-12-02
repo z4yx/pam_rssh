@@ -432,18 +432,4 @@ mod tests {
             assert!(auth_ret.is_ok());
         }
     }
-
-    #[test]
-    fn parse_user_authorized_keys() {
-        init_log();
-        enable_debug_log();
-        let username = std::env::var("USER").unwrap();
-        let result = super::auth_keys::parse_user_authorized_keys(&username);
-        assert!(result.is_ok());
-        let keys = result.unwrap();
-        assert!(keys.len() > 0);
-        for item in keys {
-            debug!("key: {:?}", item);
-        }
-    }
 }

@@ -65,23 +65,32 @@ install -D -m 0755 target/release/libpam_rssh.so \
     %{buildroot}%{_libdir}/security/libpam_rssh.so
 
 %check
-# The unit tests need an ssh-agent preloaded with the supported key types.
-export SSH_AUTH_SOCK=/tmp/ssh-agent.sock
-export USER=$(whoami)
-test -f $HOME/.ssh/id_ecdsa521 || ssh-keygen -N "" -t ecdsa -b 521 -f $HOME/.ssh/id_ecdsa521
-test -f $HOME/.ssh/id_ecdsa384 || ssh-keygen -N "" -t ecdsa -b 384 -f $HOME/.ssh/id_ecdsa384
-test -f $HOME/.ssh/id_ecdsa256 || ssh-keygen -N "" -t ecdsa -b 256 -f $HOME/.ssh/id_ecdsa256
-test -f $HOME/.ssh/id_ed25519 || ssh-keygen -N "" -t ed25519 -f $HOME/.ssh/id_ed25519
-test -f $HOME/.ssh/id_rsa || ssh-keygen -N "" -t rsa -f $HOME/.ssh/id_rsa
+# The unit tests need an ssh-agent loaded with one key of each supported type.
+# Everything happens in a throwaway directory: the build must neither use nor
+# modify the build user's ~/.ssh, and a failing test must not leave an agent or
+# the keys behind.
+set -e
+workdir=$(mktemp -d)
+export SSH_AUTH_SOCK="$workdir/agent.sock"
+cleanup() {
+    ssh-agent -k >/dev/null 2>&1 || true
+    rm -rf "$workdir" || true
+}
+trap cleanup EXIT
+
+ssh-keygen -q -N "" -t ecdsa -b 521 -f "$workdir/id_ecdsa521"
+ssh-keygen -q -N "" -t ecdsa -b 384 -f "$workdir/id_ecdsa384"
+ssh-keygen -q -N "" -t ecdsa -b 256 -f "$workdir/id_ecdsa256"
+ssh-keygen -q -N "" -t ed25519 -f "$workdir/id_ed25519"
+ssh-keygen -q -N "" -t rsa -b 3072 -f "$workdir/id_rsa"
+
 eval "$(ssh-agent -a "$SSH_AUTH_SOCK")"
-ssh-add $HOME/.ssh/id_ecdsa521
-ssh-add $HOME/.ssh/id_ecdsa384
-ssh-add $HOME/.ssh/id_ecdsa256
-ssh-add $HOME/.ssh/id_ed25519
-ssh-add $HOME/.ssh/id_rsa
-cp $HOME/.ssh/id_rsa.pub $HOME/.ssh/authorized_keys
+ssh-add "$workdir/id_ecdsa521"
+ssh-add "$workdir/id_ecdsa384"
+ssh-add "$workdir/id_ecdsa256"
+ssh-add "$workdir/id_ed25519"
+ssh-add "$workdir/id_rsa"
 cargo test --release --offline
-ssh-agent -k
 
 %files
 %{_libdir}/security/libpam_rssh.so
