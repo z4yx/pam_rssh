@@ -6,7 +6,7 @@
 
 Name:           pam-rssh
 Version:        1.2.3
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        PAM module for SSH-agent based authentication
 
 License:        MIT
@@ -98,6 +98,9 @@ cargo test --release --offline
 %license LICENSE
 
 %changelog
+* Thu Dec 03 2026 Yuxiang Zhang <z4yx@users.noreply.github.com> - 1.2.3-2
+- Run the test suite in a throwaway directory instead of the build user's home (#43)
+
 * Sun Nov 22 2026 Yuxiang Zhang <z4yx@users.noreply.github.com> - 1.2.3-1
 - Reject security-key signatures without the FIDO user-presence flag (#38, #39)
 - Add the no-touch-required authorized_keys option (#38, #39)

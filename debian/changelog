@@ -1,3 +1,12 @@
+pam-rssh (1.2.3-2) unstable; urgency=medium
+
+  * Run the test suite in a throwaway directory instead of the build user's
+    home: the RPM, DEB and CI builds no longer create test keys in ~/.ssh or
+    overwrite ~/.ssh/authorized_keys, and the test ssh-agent is always
+    terminated and its directory removed. (#43)
+
+ -- Yuxiang Zhang <z4yx@users.noreply.github.com>  Thu, 03 Dec 2026 00:00:00 +0000
+
 pam-rssh (1.2.3-1) unstable; urgency=medium
 
   * Reject security-key signatures whose FIDO user-presence flag is clear
