@@ -15,7 +15,7 @@ multisock = "^1.0.0"
 byteorder = "1.5.0"
 base64 = "^0.22.1"
 openssl-sys = "^0.9"
-openssl = "^0.10"
+openssl = "^0.10.79"
 log = { version = "^0.4", features = ["std", "serde"] }
 subst = "^0.3.0"
 libsyslog = "^0.1.1"
