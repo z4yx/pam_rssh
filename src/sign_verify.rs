@@ -78,6 +78,8 @@ impl ToOpensslKey for PublicKey {
                 let dsa = Dsa::from_public_components(p, q, g, y)?;
                 Ok((PKey::from_dsa(dsa)?, Some(MessageDigest::sha1())))
             }
+            // A composite of two keys: verify_signature() checks it on its own.
+            PublicKey::MlDsa44Ed25519(_) => Err(RsshErr::ParsePubkeyErr.into_ptr()),
         }
     }
 }
@@ -173,6 +175,71 @@ fn preprocess_content_and_sig(
     }
 }
 
+/// Name of the composite ML-DSA-44 and Ed25519 algorithm in OpenSSH 10.6.
+const MLDSA44_ED25519: &str = "ssh-mldsa44-ed25519";
+
+/// Verifies an `ssh-mldsa44-ed25519` signature blob over `msg`.
+///
+/// Follows OpenSSH 10.6 (`ssh-mldsa-eddsa.c`): the ML-DSA-44 and the Ed25519
+/// signature are each made over the same composite message, and both must
+/// hold.
+#[cfg(ossl350)]
+fn verify_mldsa44_ed25519(msg: &[u8], pk: &[u8], sig: &[u8]) -> Result<bool, ErrType> {
+    use openssl::md_ctx::MdCtx;
+    use openssl::pkey::{Id, KeyType};
+    use openssl::sha::sha512;
+    use openssl::sign::Verifier;
+
+    const MLDSA44_PK_LEN: usize = 1312;
+    const MLDSA44_SIG_LEN: usize = 2420;
+    const ED25519_PK_LEN: usize = 32;
+    const ED25519_SIG_LEN: usize = 64;
+    const PREFIX: &[u8] = b"CompositeAlgorithmSignatures2025";
+    const LABEL: &[u8] = b"COMPSIG-MLDSA44-Ed25519-SHA512";
+
+    if pk.len() != MLDSA44_PK_LEN + ED25519_PK_LEN {
+        return Err(RsshErr::ParsePubkeyErr.into_ptr());
+    }
+    if sig.len() != MLDSA44_SIG_LEN + ED25519_SIG_LEN {
+        return Err(RsshErr::InvalidSigErr.into_ptr());
+    }
+
+    // The composite message: prefix, label, an empty context (its length
+    // byte only) and the SHA-512 of the signed data.
+    let mut m_prime = Vec::with_capacity(PREFIX.len() + LABEL.len() + 1 + 64);
+    m_prime.extend_from_slice(PREFIX);
+    m_prime.extend_from_slice(LABEL);
+    m_prime.push(0);
+    m_prime.extend_from_slice(&sha512(msg));
+
+    let (mldsa_pk, ed25519_pk) = pk.split_at(MLDSA44_PK_LEN);
+    let (mldsa_sig, ed25519_sig) = sig.split_at(MLDSA44_SIG_LEN);
+
+    // ML-DSA-44 signs with the label as its FIPS 204 context string.
+    let mldsa = PKey::public_key_from_raw_bytes_ex(None, KeyType::ML_DSA_44, None, mldsa_pk)?;
+    let mut md_ctx = MdCtx::new()?;
+    md_ctx
+        .digest_verify_init(None, &mldsa)?
+        .set_context_string(LABEL)?;
+    // digest_verify() reports a signature that does not match as an error,
+    // not as Ok(false), so any error counts as a failed verification.
+    let mldsa_ok = md_ctx.digest_verify(&m_prime, mldsa_sig).unwrap_or(false);
+    debug!("    ML-DSA-44 part valid: {}", mldsa_ok);
+
+    let ed25519 = PKey::public_key_from_raw_bytes(ed25519_pk, Id::ED25519)?;
+    let ed25519_ok = Verifier::new_without_digest(&ed25519)?.verify_oneshot(ed25519_sig, &m_prime)?;
+    debug!("    Ed25519 part valid: {}", ed25519_ok);
+
+    Ok(mldsa_ok && ed25519_ok)
+}
+
+/// Refuses `ssh-mldsa44-ed25519` signatures: OpenSSL before 3.5 has no ML-DSA.
+#[cfg(not(ossl350))]
+fn verify_mldsa44_ed25519(_msg: &[u8], _pk: &[u8], _sig: &[u8]) -> Result<bool, ErrType> {
+    error!("{} keys need OpenSSL 3.5 or newer", MLDSA44_ED25519);
+    Err(RsshErr::SignVerifyErr.into_ptr())
+}
+
 pub fn verify_signature(
     raw_content: &[u8],
     pubkey: &PublicKey,
@@ -180,6 +247,15 @@ pub fn verify_signature(
     require_user_presence: bool,
 ) -> Result<bool, ErrType> {
     use openssl::sign::Verifier;
+
+    if let PublicKey::MlDsa44Ed25519(key) = pubkey {
+        debug!("SSH public key: ML-DSA-44 and Ed25519 composite");
+        let sig: proto::Signature = from_bytes(ssh_signature)?;
+        if sig.algorithm != MLDSA44_ED25519 {
+            return Err(RsshErr::InvalidSigErr.into_ptr());
+        }
+        return verify_mldsa44_ed25519(raw_content, &key.pk, &sig.blob);
+    }
 
     let (content, signature) =
         preprocess_content_and_sig(raw_content, ssh_signature, pubkey, require_user_presence)?;
@@ -354,4 +430,99 @@ fn rejects_missing_user_presence_ecdsa() {
     // User presence bit set: accepted.
     assert!(preprocess_content_and_sig(b"msg", &sk_sig(0x01), &sk_key, true).is_ok());
     assert!(preprocess_content_and_sig(b"msg", &sk_sig(0x05), &sk_key, true).is_ok());
+}
+
+/// Parses the ML-DSA test key and its signature, made by OpenSSH 10.6's
+/// ssh-agent over `MLDSA_TEST_MSG`.
+///
+/// To make new ones: `ssh-keygen -t mldsa44-ed25519`, add the key to an agent,
+/// send it an SSH2_AGENTC_SIGN_REQUEST for `MLDSA_TEST_MSG` with flags 0, and
+/// store the base64 of the returned signature blob in the `.sig` file.
+#[cfg(test)]
+fn mldsa_test_vector() -> (PublicKey, proto::Signature) {
+    use base64::{engine::general_purpose, Engine as _};
+
+    let line = include_str!("../testdata/mldsa44_ed25519.pub").to_string();
+    let keys = super::auth_keys::parse_content_of_authorized_keys(&line).unwrap();
+    assert_eq!(keys.len(), 1);
+    let sig = general_purpose::STANDARD
+        .decode(include_str!("../testdata/mldsa44_ed25519.sig").trim())
+        .unwrap();
+    (keys[0].pubkey.clone(), from_bytes(&sig).unwrap())
+}
+
+#[cfg(all(test, ossl350))]
+const MLDSA_TEST_MSG: &[u8] = b"pam_rssh ML-DSA test";
+
+#[test]
+fn parses_mldsa44_ed25519_key() {
+    let (key, sig) = mldsa_test_vector();
+    match key {
+        PublicKey::MlDsa44Ed25519(k) => assert_eq!(k.pk.len(), 1312 + 32),
+        _ => panic!("not an ML-DSA key: {:?}", key),
+    }
+    assert_eq!(sig.algorithm, MLDSA44_ED25519);
+    assert_eq!(sig.blob.len(), 2420 + 64);
+}
+
+#[test]
+#[cfg(ossl350)]
+fn verifies_mldsa44_ed25519_signature() {
+    use ssh_agent::proto::to_bytes;
+
+    let (key, sig) = mldsa_test_vector();
+    let verify = |msg: &[u8], sig: &proto::Signature| {
+        verify_signature(msg, &key, &to_bytes(sig).unwrap(), true)
+    };
+
+    assert!(verify(MLDSA_TEST_MSG, &sig).unwrap());
+    assert!(!verify(b"another message", &sig).unwrap());
+
+    // A change in either half fails: both signatures are checked.
+    for at in [10, 2420 + 10] {
+        let mut bad = sig.clone();
+        bad.blob[at] ^= 1;
+        assert!(!verify(MLDSA_TEST_MSG, &bad).unwrap(), "byte {} changed", at);
+    }
+
+    let mut renamed = sig.clone();
+    renamed.algorithm = "ssh-ed25519".to_string();
+    assert!(verify(MLDSA_TEST_MSG, &renamed).is_err());
+
+    let mut short = sig.clone();
+    short.blob.truncate(2420);
+    assert!(verify(MLDSA_TEST_MSG, &short).is_err());
+}
+
+#[test]
+fn rejects_malformed_mldsa44_ed25519() {
+    use ssh_agent::proto::public_key::MlDsa44Ed25519PublicKey;
+    use ssh_agent::proto::to_bytes;
+
+    let (key, sig) = mldsa_test_vector();
+    let msg = b"pam_rssh ML-DSA test";
+
+    // Bytes after the signature blob.
+    let mut trailing = to_bytes(&sig).unwrap();
+    trailing.push(0);
+    assert!(verify_signature(msg, &key, &trailing, true).is_err());
+
+    // A public key one byte short.
+    let short_key = match &key {
+        PublicKey::MlDsa44Ed25519(k) => PublicKey::MlDsa44Ed25519(MlDsa44Ed25519PublicKey {
+            pk: k.pk[..k.pk.len() - 1].to_vec(),
+        }),
+        _ => unreachable!(),
+    };
+    assert!(verify_signature(msg, &short_key, &to_bytes(&sig).unwrap(), true).is_err());
+}
+
+#[test]
+#[cfg(not(ossl350))]
+fn refuses_mldsa44_ed25519_without_mldsa() {
+    use ssh_agent::proto::to_bytes;
+
+    let (key, sig) = mldsa_test_vector();
+    let msg = b"pam_rssh ML-DSA test";
+    assert!(verify_signature(msg, &key, &to_bytes(&sig).unwrap(), true).is_err());
 }

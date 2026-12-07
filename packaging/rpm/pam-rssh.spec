@@ -51,6 +51,7 @@ Supported SSH key types:
 - ECDSA-SK (FIDO2/U2F)
 - ED25519
 - ED25519-SK (FIDO2)
+- ML-DSA-44 + ED25519 (ssh-mldsa44-ed25519, if built against OpenSSL 3.5+)
 
 %prep
 %autosetup -n pam-rssh-%{version}

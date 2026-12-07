@@ -17,6 +17,7 @@ Currently supported SSH public key types:
 - ECDSA-SK (FIDO2/U2F)
 - ED25519
 - ED25519-SK (FIDO2)
+- ML-DSA-44 + ED25519 (`ssh-mldsa44-ed25519`, post-quantum, OpenSSH 10.6+; needs pam_rssh built against OpenSSL 3.5+)
 
 ## Build and Install
 
