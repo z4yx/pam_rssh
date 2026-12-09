@@ -24,6 +24,7 @@ pub enum RsshErr {
     SendPromptErr,
     CmdlineTooLongErr(usize),
     ChallengeErr(String),
+    EnvNameErr(String),
 }
 
 impl RsshErr {
@@ -61,6 +62,7 @@ impl Display for RsshErr {
             RsshErr::SendPromptErr => S!("Failed to send prompt message"),
             RsshErr::CmdlineTooLongErr(len) => format!("Command line is too long to send to the agent ({} bytes)", len),
             RsshErr::ChallengeErr(name) => format!("Unknown challenge `{}`", name),
+            RsshErr::EnvNameErr(name) => format!("Invalid environment variable name `{}`", name),
         };
         f.write_str(&msg)
     }

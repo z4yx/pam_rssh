@@ -7,6 +7,7 @@ mod logger;
 mod sign_verify;
 mod ssh_agent_auth;
 mod pam_items;
+mod pam_env;
 mod request;
 
 use log::*;
@@ -19,10 +20,16 @@ use libsyslog::{Facility, Logopt};
 
 use std::ffi::CStr;
 use std::str::FromStr;
+use base64::Engine as _;
 use pam::conv::Conv;
 use subst::VariableMap;
 use self::error::RsshErr;
 use self::logger::ConsoleLogger;
+
+/// Default name of the PAM environment variable that carries the public key
+/// which passed authentication, in `authorized_keys` format
+/// (`<type> <base64>`). Used by the `export_key` option.
+const ENV_AUTH_KEY: &str = "PAM_RSSH_AUTH_KEY";
 
 type ErrType = Box<dyn std::error::Error>;
 
@@ -40,6 +47,29 @@ fn get_username_from_pam(pamh: &PamHandle) -> Result<&str, ErrType> {
     let user_item: User = pamh.get_item().map_err(|_| RsshErr::GetUserErr)?.ok_or(RsshErr::GetUserErr)?;
     let user = user_item.to_str().map_err(|_| RsshErr::UsernameDecodeErr)?;
     Ok(user)
+}
+
+/// Renders a public key the way it appears in an `authorized_keys` file, minus
+/// the options and comment: `<key-type> <base64 blob>`.
+fn pubkey_to_authorized_keys_line(key: &PublicKey) -> Result<String, ErrType> {
+    let blob = ssh_agent::proto::to_bytes(key)?;
+    Ok(format!(
+        "{} {}",
+        key.key_type(),
+        base64::engine::general_purpose::STANDARD.encode(blob)
+    ))
+}
+
+/// Whether `name` is usable as an environment variable name, so that we never
+/// hand `pam_putenv` something like `A B` or an empty string, which the PAM
+/// client would either reject or store under a name nobody can look up.
+fn is_valid_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 fn read_authorized_keys(
@@ -150,6 +180,9 @@ impl PamHooks for PamRssh {
         let mut authorized_keys_command_user = String::new();
         let mut cue = false;
         let mut request_challenge = false;
+        // Empty means "do not export the key": the behaviour is opt-in so that
+        // existing deployments do not suddenly grow a variable in every session.
+        let mut export_key_name = String::new();
         let mut cue_prompt = "Please touch the device.".to_string();
         for carg in args {
             let kv: Vec<&str> = carg.to_str().unwrap_or("").splitn(2, '=').collect();
@@ -195,6 +228,20 @@ impl PamHooks for PamRssh {
                             "pam_ssh_agent_auth" => true,
                             _ => return Err(RsshErr::ChallengeErr(kv[1].to_string()).into_ptr()),
                         };
+                    }
+                    "export_key" => {
+                        // `export_key` alone exports under the default name;
+                        // `export_key=<name>` lets the PAM stack pick its own.
+                        let name = if kv.len() == 1 || kv[1].is_empty() {
+                            ENV_AUTH_KEY.to_string()
+                        } else {
+                            substitute_variables(&kv, &pam_vars)?
+                        };
+                        if is_valid_env_name(&name) {
+                            export_key_name = name;
+                        } else {
+                            return Err(RsshErr::EnvNameErr(name).into_ptr());
+                        }
                     }
                     _ => {
                         return Err(RsshErr::OptNameErr(kv[0].to_string()).into_ptr());
@@ -271,6 +318,7 @@ impl PamHooks for PamRssh {
         };
 
         let mut agent = ssh_agent_auth::AgentClient::new(ssh_agent_addr.as_str());
+        let mut auth_key: Option<PublicKey> = None;
         let result = agent.list_identities().map(|client_keys| {
             debug!("SSH-Agent reports {} keys", client_keys.len());
             for (i, key) in client_keys.iter().enumerate() {
@@ -294,6 +342,7 @@ impl PamHooks for PamRssh {
                 match authenticate_via_agent(&mut agent, &key, &challenge, authorized.requires_user_presence()) {
                     Ok(_) => {
                         info!("Successful authentication");
+                        auth_key = Some(key.clone());
                         return true;
                     }
                     Err(e) => {
@@ -306,7 +355,29 @@ impl PamHooks for PamRssh {
             false
         });
         match result {
-            Ok(true) => PamResultCode::PAM_SUCCESS,
+            Ok(true) => {
+                // Publish the key that was actually used, so that a PAM client
+                // (e.g. a setgid helper editing authorized_keys) can tell which
+                // key proved the user's identity instead of guessing.
+                if !export_key_name.is_empty() {
+                    if let Some(key) = auth_key {
+                        match pubkey_to_authorized_keys_line(&key) {
+                            Ok(line) => {
+                                if let Err(e) = pam_env::putenv(pamh, &export_key_name, &line) {
+                                    warn!(
+                                        "Cannot export the authenticated key as {}: {:?}",
+                                        export_key_name, e
+                                    );
+                                }
+                            }
+                            // A failure here must not turn a valid authentication
+                            // into a rejection; the key is only extra information.
+                            Err(e) => warn!("Cannot serialize the authenticated key: {}", e),
+                        }
+                    }
+                }
+                PamResultCode::PAM_SUCCESS
+            }
             Ok(false) => PamResultCode::PAM_AUTH_ERR,
             Err(e) => {
                 error!("{}", e);
@@ -415,6 +486,33 @@ mod tests {
         let other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUX\n";
         let other = super::auth_keys::parse_content_of_authorized_keys(&other.to_string()).unwrap();
         assert!(super::is_key_authorized(&other[0].pubkey, &entries).is_none());
+    }
+
+    #[test]
+    fn pubkey_serialization_roundtrip() {
+        // What ssh-agent hands us must render back to the very same
+        // authorized_keys line, otherwise the consumer cannot match it against
+        // the file it is about to rewrite.
+        for line in [
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIF897WMio+yRRHduYRUcWiaZ0Qhc7Hi/62N5kEK3Axak",
+            "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCWn+0PBUxbUmV3ls5mGPsjgS5cgweMRl1RA146Gh15B+iDvDPn4HBWznzScmmTwKQ2qIjp9XSglbB/zxY1FWjV/CJyo0a/x/lrUE1RDG7D+jONrBUAEq7m9P13J6PPNuuicjOnhMbIu8Hxt4x8Q+hdfPT7xfg7gz+VvcVvo5TpJsWqCouaUJUYWScv/5eZr4uTgj35eZi/uV2HAh1h72dCVeRfEE+51hFh00Y80SZxaWAcOU0L6fjRp4Zd3hV7TdUfEgJdOM6qMWzaasmi0EcTWNMilfXpssoK0GFwZdK+5+Ty8fuh9RQufj7HLBICnbQjhfv0JjTU7T1orS/jEq89",
+            "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBK45X9gGAUN3Qb55B6XOPLV7iRaFsZRiVCbAX19zCE2bPKVdCKDxIhm8b/beL3PPVRWfmmGTYPh7B4eeMq2LqIc=",
+        ] {
+            let entries =
+                super::auth_keys::parse_content_of_authorized_keys(&line.to_string()).unwrap();
+            let rendered = super::pubkey_to_authorized_keys_line(&entries[0].pubkey).unwrap();
+            assert_eq!(rendered, line);
+        }
+    }
+
+    #[test]
+    fn env_name_validation() {
+        for ok in ["PAM_RSSH_AUTH_KEY", "_K", "K1", "a_b_c"] {
+            assert!(super::is_valid_env_name(ok), "{} should be accepted", ok);
+        }
+        for bad in ["", "1K", "K-1", "K.DOT", "K V", "K=V", "K\n", "密钥"] {
+            assert!(!super::is_valid_env_name(bad), "{} should be rejected", bad);
+        }
     }
 
     #[test]

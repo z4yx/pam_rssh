@@ -136,6 +136,7 @@ The following arguments are supported:
 - `cue` Enable device interaction prompt. When enabled, displays a message reminding the user to touch their device during authentication.
 - `[cue_prompt=<message>]` Set custom prompt message for device interaction. Default: "Please touch the device". Use square brackets to include spaces in the message.
 - `challenge=<random|pam_ssh_agent_auth>` What the ssh-agent is asked to sign. Defaults to `random`, 32 random bytes. `pam_ssh_agent_auth` sends the details of the request instead; see [Request Details for the Agent](#request-details-for-the-agent).
+- `export_key[=<name>]` Export the public key that passed authentication to the PAM environment, under `<name>` or `PAM_RSSH_AUTH_KEY` if omitted. Disabled by default; see [Exported Authentication Key](#exported-authentication-key).
 
 Arguments should be appended to the PAM rule. For example:
 
@@ -187,6 +188,39 @@ auth sufficient libpam_rssh.so auth_key_file=/etc/authorized_keys/${user}.keys c
 ```
 
 The command line is taken from the process's own arguments and the host name from `gethostname()`, so the request is filled in wherever the module builds, including macOS (which has no `/proc`). Requests longer than 64 KiB are refused rather than cut short. Unlike pam_ssh_agent_auth, empty arguments are kept, so the command the agent sees is the command being run.
+
+## Exported Authentication Key
+
+With `export_key`, the module publishes the public key that actually signed the
+challenge into the PAM environment, in `authorized_keys` format (`<key-type>
+<base64 blob>`, without options or comment). A PAM client can read it right
+after `pam_authenticate()` with `pam_getenv()`, or via `pam_getenvlist()` the
+way sshd and sudo collect the PAM environment for the session.
+
+This lets a helper that edits a root-owned `authorized_keys` file verify that
+the user is not removing the very key they just authenticated with:
+
+```
+auth sufficient libpam_rssh.so auth_key_file=/etc/authorized_keys/${user}.keys export_key
+```
+
+```c
+const char *used = pam_getenv(pamh, "PAM_RSSH_AUTH_KEY");
+```
+
+The option is off by default, so existing setups keep their environment
+untouched. `export_key=<name>` picks a different variable name, with the same
+variable substitution as other arguments:
+
+```
+auth sufficient libpam_rssh.so auth_key_file=/etc/authorized_keys/${user}.keys export_key=RSSH_KEY_${user}
+```
+
+The variable is set only when authentication succeeds, and it always describes
+the key whose signature was verified — not merely the first key the agent
+offered. Since any PAM client can set environment variables, treat it as a hint
+for the program that ran the PAM transaction itself, not as a trusted value in
+an arbitrarily inherited environment.
 
 ## Use Variables in Arguments
 
