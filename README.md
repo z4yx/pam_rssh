@@ -93,6 +93,14 @@ The resulting `.rpm` files are written to `./rpm-artifacts/`. The module is
 installed to `/usr/lib64/security/libpam_rssh.so`. CI builds for Fedora
 (42/43/44/45) are handled by `.github/workflows/rpm-release.yml`.
 
+To build for another architecture label than the host default, set
+`RPM_TARGET`, which is passed to `rpmbuild --target`. For example, on
+AlmaLinux 10's x86-64-v2 variant this produces an `x86_64_v2` package:
+
+```
+RPM_TARGET=x86_64_v2 ./packaging/rpm/build.sh
+```
+
 
 ## Config
 
