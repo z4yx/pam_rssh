@@ -262,10 +262,12 @@ impl PamHooks for PamRssh {
         let cue_sent = std::cell::Cell::new(false);
         let send_prompt = || -> PamResult<()> {
             if cue && !cue_sent.get() {
+                debug!("Sending touch cue: {:?}", cue_prompt);
                 pamh.get_item::<Conv>()?
                     .ok_or(PamResultCode::PAM_BUF_ERR)?
                     .send(PAM_TEXT_INFO, &cue_prompt)?;
                 cue_sent.set(true);
+                debug!("Touch cue sent");
             }
             Ok(())
         };
@@ -288,8 +290,8 @@ impl PamHooks for PamRssh {
                         i
                     );
                 }
-                if let Err(_) = send_prompt() {
-                    warn!("{}", RsshErr::SendPromptErr);
+                if let Err(e) = send_prompt() {
+                    warn!("Key[{}]: {}: {:?}", i, RsshErr::SendPromptErr, e);
                 }
                 match authenticate_via_agent(&mut agent, &key, &challenge, authorized.requires_user_presence()) {
                     Ok(_) => {
@@ -301,6 +303,9 @@ impl PamHooks for PamRssh {
                         continue; // try next key
                     }
                 }
+            }
+            if cue && !cue_sent.get() {
+                debug!("No authorized key matched; the touch cue was not sent");
             }
             warn!("None of these keys passed authentication");
             false
