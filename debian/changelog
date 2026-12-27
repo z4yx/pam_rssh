@@ -1,3 +1,16 @@
+pam-rssh (1.2.4-1) unstable; urgency=medium
+
+  * Add support for ssh-mldsa44-ed25519 (ML-DSA-44 and Ed25519 composite)
+    keys, introduced in OpenSSH 10.6. Requires OpenSSL 3.5 or newer at build
+    and run time; builds against older OpenSSL still work and refuse such
+    keys. (#44, #45)
+  * Allow setting the rpmbuild target with RPM_TARGET, e.g. x86_64_v2 on
+    AlmaLinux 10's x86-64-v2 variant. (#46)
+  * Log the touch cue being sent and the PAM error when sending it fails, to
+    make cue display issues easier to diagnose. (#37)
+
+ -- Yuxiang Zhang <z4yx@users.noreply.github.com>  Sun, 27 Dec 2026 00:00:00 +0000
+
 pam-rssh (1.2.3-2) unstable; urgency=medium
 
   * Run the test suite in a throwaway directory instead of the build user's

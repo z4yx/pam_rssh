@@ -5,8 +5,8 @@
 # script (and .github/workflows/rpm-release.yml) takes care of that.
 
 Name:           pam-rssh
-Version:        1.2.3
-Release:        2%{?dist}
+Version:        1.2.4
+Release:        1%{?dist}
 Summary:        PAM module for SSH-agent based authentication
 
 License:        MIT
@@ -99,6 +99,11 @@ cargo test --release --offline
 %license LICENSE
 
 %changelog
+* Sun Dec 27 2026 Yuxiang Zhang <z4yx@users.noreply.github.com> - 1.2.4-1
+- Add support for ssh-mldsa44-ed25519 keys (OpenSSL 3.5+ needed) (#44, #45)
+- Allow setting the rpmbuild target with RPM_TARGET (#46)
+- Log the touch cue being sent and why it failed (#37)
+
 * Thu Dec 03 2026 Yuxiang Zhang <z4yx@users.noreply.github.com> - 1.2.3-2
 - Run the test suite in a throwaway directory instead of the build user's home (#43)
 
