@@ -21,6 +21,43 @@ pub struct AgentClient<'a> {
 
 static NET_RETRY_CNT: u32 = 3;
 
+/// sudo blocks SIGINT during authentication, so Ctrl+C would only take effect after the agent has
+/// answered. While this guard exists, Ctrl+C ends the program immediately. Programs that ignore
+/// SIGINT or don't block it aren't affected.
+struct InterruptGuard(Option<(libc::sigset_t, libc::sigaction)>);
+
+impl InterruptGuard {
+    fn new() -> Self {
+        // SAFETY: these C structs may be all zeros, and none of the calls keeps a pointer.
+        unsafe {
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            let mut action: libc::sigaction = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask);
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut action);
+            if libc::sigismember(&mask, libc::SIGINT) != 1 || action.sa_sigaction == libc::SIG_IGN {
+                return Self(None);
+            }
+            let mut unblocked = mask;
+            libc::sigdelset(&mut unblocked, libc::SIGINT);
+            libc::signal(libc::SIGINT, libc::SIG_DFL);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &unblocked, std::ptr::null_mut());
+            Self(Some((mask, action)))
+        }
+    }
+}
+
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        if let Some((mask, action)) = &self.0 {
+            // SAFETY: restores the values saved above.
+            unsafe {
+                libc::pthread_sigmask(libc::SIG_SETMASK, mask, std::ptr::null_mut());
+                libc::sigaction(libc::SIGINT, action, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
 impl<'a> AgentClient<'a> {
     pub fn new(addr: &str) -> AgentClient<'_> {
         AgentClient { addr, stream: None }
@@ -69,6 +106,7 @@ impl<'a> AgentClient<'a> {
     }
 
     fn call_agent(&mut self, cmd: &Message, retry: u32) -> Result<Message, ErrType> {
+        let _guard = InterruptGuard::new();
         let mut ret: Result<Message, ErrType> = Err(RsshErr::RetryLT1Err.into_ptr());
         for _i in 0..retry {
             ret = self.call_agent_once(cmd);
@@ -129,5 +167,43 @@ impl<'a> AgentClient<'a> {
         } else {
             Err(RsshErr::InvalidRspErr.into_ptr())
         }
+    }
+}
+
+#[test]
+fn interrupt_guard_restores_sigint() {
+    extern "C" fn handler(_: libc::c_int) {}
+    let handler = handler as *const () as libc::sighandler_t;
+
+    // the handler of SIGINT and whether it is blocked
+    fn state() -> (libc::sighandler_t, bool) {
+        unsafe {
+            let mut mask: libc::sigset_t = std::mem::zeroed();
+            let mut action: libc::sigaction = std::mem::zeroed();
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask);
+            libc::sigaction(libc::SIGINT, std::ptr::null(), &mut action);
+            (action.sa_sigaction, libc::sigismember(&mask, libc::SIGINT) == 1)
+        }
+    }
+
+    unsafe {
+        let mut sigint: libc::sigset_t = std::mem::zeroed();
+        let mut old_mask: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut sigint);
+        libc::sigaddset(&mut sigint, libc::SIGINT);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &sigint, &mut old_mask);
+        let old_handler = libc::signal(libc::SIGINT, handler);
+
+        let guard = InterruptGuard::new();
+        assert_eq!(state(), (libc::SIG_DFL, false));
+        drop(guard);
+        assert_eq!(state(), (handler, true));
+
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        let _guard = InterruptGuard::new();
+        assert_eq!(state(), (libc::SIG_IGN, true));
+
+        libc::signal(libc::SIGINT, old_handler);
+        libc::pthread_sigmask(libc::SIG_SETMASK, &old_mask, std::ptr::null_mut());
     }
 }
