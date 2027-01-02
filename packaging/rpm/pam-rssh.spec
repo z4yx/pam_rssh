@@ -5,7 +5,7 @@
 # script (and .github/workflows/rpm-release.yml) takes care of that.
 
 Name:           pam-rssh
-Version:        1.2.4
+Version:        1.3.0
 Release:        1%{?dist}
 Summary:        PAM module for SSH-agent based authentication
 
@@ -99,6 +99,12 @@ cargo test --release --offline
 %license LICENSE
 
 %changelog
+* Sat Jan 02 2027 Yuxiang Zhang <z4yx@users.noreply.github.com> - 1.3.0-1
+- Harden authorized_keys_command environment, command path and credentials
+- Harden SSH_AUTH_SOCK ownership checks and credential switching
+- Apply an authorized_keys option whitelist and implement verify-required
+- Add cue[=error_msg|info_msg] to select the PAM message style (#37)
+
 * Sun Dec 27 2026 Yuxiang Zhang <z4yx@users.noreply.github.com> - 1.2.4-1
 - Add support for ssh-mldsa44-ed25519 keys (OpenSSL 3.5+ needed) (#44, #45)
 - Allow setting the rpmbuild target with RPM_TARGET (#46)

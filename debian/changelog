@@ -1,3 +1,17 @@
+pam-rssh (1.3.0-1) unstable; urgency=medium
+
+  * Harden authorized_keys_command: clear the environment, require an
+    absolute root-owned command that is not writable by group or others,
+    and set the supplementary groups when switching to the run user.
+  * Harden SSH_AUTH_SOCK handling: accept only absolute Unix sockets owned
+    by the invoking user and connect with that user's filesystem credential.
+  * Apply a whitelist to authorized_keys options, reject options that
+    restrict or alter authentication, and implement verify-required.
+  * Add cue[=error_msg|info_msg] to select the PAM message style; the default
+    is error_msg. (#37)
+
+ -- Yuxiang Zhang <z4yx@users.noreply.github.com>  Sat, 02 Jan 2027 00:00:00 +0000
+
 pam-rssh (1.2.4-1) unstable; urgency=medium
 
   * Add support for ssh-mldsa44-ed25519 (ML-DSA-44 and Ed25519 composite)
