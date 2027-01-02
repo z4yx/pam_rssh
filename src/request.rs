@@ -31,7 +31,6 @@
 
 use byteorder::{BigEndian, WriteBytesExt};
 use log::*;
-use pwd::Passwd;
 use ssh_agent::proto::public_key::PublicKey;
 use ssh_agent::proto::to_bytes;
 use ssh_agent::proto::KeyTypeEnum;
@@ -40,6 +39,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::error::RsshErr;
+use super::passwd;
 
 type ErrType = Box<dyn std::error::Error>;
 
@@ -69,7 +69,7 @@ impl Request {
     pub fn collect(user: &str, ruser: Option<String>, service: Option<String>) -> Result<Request, ErrType> {
         let ruser = match ruser.filter(|r| !r.is_empty()) {
             Some(r) => r,
-            None => Passwd::current_user().ok_or(RsshErr::GetUidErr)?.name,
+            None => passwd::current_user().ok_or(RsshErr::GetUidErr)?.name,
         };
         let argv = match current_argv() {
             Some(argv) => Some(argv),

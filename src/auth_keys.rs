@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::error::RsshErr;
+use super::passwd;
 
 type ErrType = Box<dyn std::error::Error>;
 
@@ -268,7 +269,7 @@ pub fn parse_authorized_keys(filename: &str) -> Result<Vec<AuthorizedKey>, ErrTy
 /// Home directory of `username` from the user database, or `/home/<username>` when the user
 /// cannot be looked up.
 fn home_dir(username: &str) -> String {
-    Passwd::from_name(username)
+    passwd::from_name(username)
         .ok()
         .flatten()
         .map(|passwd| {
@@ -416,7 +417,7 @@ pub fn run_authorized_keys_cmd(
     run_user: &str,
 ) -> Result<String, ErrType> {
     let program = validate_authorized_keys_command(auth_key_cmd)?;
-    let passwd = match Passwd::from_name(run_user)? {
+    let passwd = match passwd::from_name(run_user)? {
         Some(passwd) => passwd,
         None => {
             warn!("Failed to get the uid of `{}`", run_user);
@@ -432,7 +433,7 @@ pub fn run_authorized_keys_cmd(
     let current = if euid == 0 {
         None
     } else {
-        Passwd::current_user()
+        passwd::current_user()
     };
     let env_user = current.as_ref().unwrap_or(&passwd);
 
@@ -602,7 +603,7 @@ fn test_parse_user_authorized_keys_unknown_user() {
 fn test_run_authorized_keys_cmd() {
     let _ = log::set_boxed_logger(Box::new(super::logger::ConsoleLogger))
         .map(|()| log::set_max_level(log::LevelFilter::Debug));
-    // let whoami = Passwd::current_user().unwrap().name;
+    // let whoami = passwd::current_user().unwrap().name;
     let test_user = String::from("nobody");
 
     let mut ret = run_authorized_keys_cmd("/bin/non-exist", "root", "root");
@@ -637,7 +638,7 @@ fn test_run_authorized_keys_cmd() {
 
 #[test]
 fn test_run_authorized_keys_cmd_clears_environment() {
-    let me = Passwd::current_user().expect("current user");
+    let me = passwd::current_user().expect("current user");
     let marker = "PAM_RSSH_POC_INJECTED";
     std::env::set_var(marker, "attacker-controlled-value");
     std::env::set_var("BASH_ENV", "/tmp/pam_rssh_attacker_env");
@@ -674,7 +675,7 @@ fn test_run_authorized_keys_cmd_clears_environment() {
 fn test_run_authorized_keys_cmd_rejects_unsafe_paths() {
     use std::os::unix::fs::PermissionsExt;
 
-    let me = Passwd::current_user().expect("current user");
+    let me = passwd::current_user().expect("current user");
 
     assert!(run_authorized_keys_cmd("echo", "sb", &me.name).is_err());
     assert!(run_authorized_keys_cmd("/bin/non-exist", "sb", &me.name).is_err());
@@ -702,7 +703,7 @@ fn test_run_authorized_keys_cmd_drops_credentials_as_root() {
         eprintln!("skipped: not running as root");
         return;
     }
-    let nobody = match Passwd::from_name("nobody").unwrap() {
+    let nobody = match passwd::from_name("nobody").unwrap() {
         Some(user) => user,
         None => {
             eprintln!("skipped: no nobody user");

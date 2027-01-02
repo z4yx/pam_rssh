@@ -5,6 +5,7 @@ mod auth_keys;
 mod error;
 mod logger;
 mod pam_items;
+mod passwd;
 mod request;
 mod sign_verify;
 mod ssh_agent_auth;
@@ -20,7 +21,6 @@ use ssh_agent::proto::KeyTypeEnum;
 use self::error::RsshErr;
 use self::logger::ConsoleLogger;
 use pam::conv::Conv;
-use pwd::Passwd;
 use std::ffi::CStr;
 use std::str::FromStr;
 use subst::VariableMap;
@@ -113,7 +113,7 @@ fn retrieve_authorized_keys_from_cmd(
 fn invoking_uid(pam_vars: &pam_items::PamItemsMap) -> Result<u32, ErrType> {
     if let Some(ruser) = pam_vars.get("ruser") {
         if !ruser.is_empty() {
-            return match Passwd::from_name(&ruser)? {
+            return match passwd::from_name(&ruser)? {
                 Some(passwd) => Ok(passwd.uid),
                 None => Err(RsshErr::GetUidErr.into_ptr()),
             };

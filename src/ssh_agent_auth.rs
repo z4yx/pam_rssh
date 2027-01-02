@@ -364,7 +364,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn env_connection_drops_credential_and_restores() {
-        use pwd::Passwd;
+        use crate::passwd;
         use std::ffi::CString;
         use std::os::unix::fs::PermissionsExt;
 
@@ -372,7 +372,7 @@ mod tests {
             eprintln!("skipped: not running as root");
             return;
         }
-        let nobody = match Passwd::from_name("nobody").unwrap() {
+        let nobody = match passwd::from_name("nobody").unwrap() {
             Some(user) => user,
             None => return,
         };
