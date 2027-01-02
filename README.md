@@ -121,6 +121,26 @@ Start a ssh-agent on your client, then add your keys with `ssh-add`.
 Try to ssh to your server with forwarded agent (-A option), and make a `sudo` there. 
 
 
+## Optional Arguments
+
+The following arguments are supported:
+
+- `loglevel=<off|error|warn|info|debug|trace>` Select the level of messages logged to syslog. Defaults to `warn`.
+- `debug` Equivalent to `loglevel=debug`. 
+- `ssh_agent_addr=<IP:port or UNIX domain address>` The address of ssh-agent, configured by the administrator and trusted as-is. If omitted, the value of `SSH_AUTH_SOCK` is used; that address must be an absolute Unix socket owned by the invoking user (see the Security Notice).
+- `auth_key_file=<Path to authorized_keys>` Public keys allowed for user authentication. Defaults to `<home>/.ssh/authorized_keys`. `<home>` is read from system configuration, usually it expands to `/home/<username>`.
+- `authorized_keys_command=<Path to command>` A command to generate the authorized_keys. It must be an absolute path to an executable owned by root and not writable by group or others. It takes a single argument, the username of the user being authenticated. The standard output of this command will be parsed as authorized_keys. The command is started with a cleared environment and a fixed `PATH`. The `auth_key_file` will be ignored if you specify this argument.
+- `authorized_keys_command_user=<Username>` The `authorized_keys_command` will be run as the user specified here. If this argument is omitted, the `authorized_keys_command` will be run as the user being authenticated and a warning is logged; using a dedicated unprivileged user is recommended.
+- `cue[=error_msg|info_msg]` Enable device interaction prompt. When enabled, displays a message reminding the user to touch their device during authentication. Without a value it defaults to `error_msg`. `error_msg` sends the prompt as `PAM_ERROR_MSG` (so clients without a terminal, such as `sudo` without a tty, write it to stderr instead of the command's stdout); `info_msg` sends it as `PAM_TEXT_INFO`. Note that some graphical PAM clients display `error_msg` messages as errors.
+- `cue_prompt=<message>` Set custom prompt message for device interaction. Default: "Please touch the device". If the message contains spaces, enclose the whole argument in square brackets in the PAM rule, e.g. `[cue_prompt=The prompt message here]`.
+- `challenge=<random|pam_ssh_agent_auth>` What the ssh-agent is asked to sign. Defaults to `random`, 32 random bytes. `pam_ssh_agent_auth` sends the details of the request instead; see [Request Details for the Agent](#request-details-for-the-agent).
+
+Arguments should be appended to the PAM rule. For example:
+
+```
+auth sufficient libpam_rssh.so debug authorized_keys_command=/usr/bin/sss_ssh_authorizedkeys authorized_keys_command_user=nobody cue [cue_prompt=The prompt message here]
+```
+
 ## Security Notice
 
 The default public key authorization file used by pam_rssh is `~/.ssh/authorized_keys`. Typically, this file is writable to users, meaning any program executed by the user can modify it. This enables malicious programs to exploit the file and gain root privileges via `sudo` without the user's knowledge.
@@ -134,26 +154,6 @@ auth sufficient libpam_rssh.so auth_key_file=/etc/authorized_keys/${user}.keys
 When `authorized_keys_command` is used, the command must be an absolute path to an executable owned by root and not writable by group or other users. The invoking user's environment is not passed to the command. If `authorized_keys_command_user` is omitted, the command still runs as the user being authenticated (a warning is logged); configure a dedicated unprivileged user such as `nobody`.
 
 `SSH_AUTH_SOCK` is only accepted when it is an absolute Unix socket owned by the invoking user. pam_rssh switches its filesystem credential (fsuid on Linux, effective uid elsewhere) to that user for the connection. TCP addresses are only accepted from the administrator-configured `ssh_agent_addr`.
-
-## Optional Arguments
-
-The following arguments are supported:
-
-- `loglevel=<off|error|warn|info|debug|trace>` Select the level of messages logged to syslog. Defaults to `warn`.
-- `debug` Equivalent to `loglevel=debug`. 
-- `ssh_agent_addr=<IP:port or UNIX domain address>` The address of ssh-agent, configured by the administrator and trusted as-is. If omitted, the value of `SSH_AUTH_SOCK` is used; that address must be an absolute Unix socket owned by the invoking user (see the Security Notice).
-- `auth_key_file=<Path to authorized_keys>` Public keys allowed for user authentication. Defaults to `<home>/.ssh/authorized_keys`. `<home>` is read from system configuration, usually it expands to `/home/<username>`.
-- `authorized_keys_command=<Path to command>` A command to generate the authorized_keys. It must be an absolute path to an executable owned by root and not writable by group or others. It takes a single argument, the username of the user being authenticated. The standard output of this command will be parsed as authorized_keys. The command is started with a cleared environment and a fixed `PATH`. The `auth_key_file` will be ignored if you specify this argument.
-- `authorized_keys_command_user=<Username>` The `authorized_keys_command` will be run as the user specified here. If this argument is omitted, the `authorized_keys_command` will be run as the user being authenticated and a warning is logged; using a dedicated unprivileged user is recommended.
-- `cue[=error_msg|info_msg]` Enable device interaction prompt. When enabled, displays a message reminding the user to touch their device during authentication. Without a value it defaults to `error_msg`. `error_msg` sends the prompt as `PAM_ERROR_MSG` (so clients without a terminal, such as `sudo` without a tty, write it to stderr instead of the command's stdout); `info_msg` sends it as `PAM_TEXT_INFO`. Note that some graphical PAM clients display `error_msg` messages as errors.
-- `[cue_prompt=<message>]` Set custom prompt message for device interaction. Default: "Please touch the device". Use square brackets to include spaces in the message.
-- `challenge=<random|pam_ssh_agent_auth>` What the ssh-agent is asked to sign. Defaults to `random`, 32 random bytes. `pam_ssh_agent_auth` sends the details of the request instead; see [Request Details for the Agent](#request-details-for-the-agent).
-
-Arguments should be appended to the PAM rule. For example:
-
-```
-auth sufficient libpam_rssh.so debug authorized_keys_command=/usr/bin/sss_ssh_authorizedkeys authorized_keys_command_user=nobody cue [cue_prompt=The prompt message here]
-```
 
 ## Authorized Keys File Options
 
@@ -170,6 +170,13 @@ change how a signature is verified:
   Without this option (the default, which matches OpenSSH's sshd) such a
   signature is rejected and an error mentioning the missing user presence is
   logged. This keeps the touch as the human-presence step of the authentication.
+
+  Only use `no-touch-required` for keys that were intentionally created without
+  touch protection. Once this option is set, pam_rssh logs at debug level that
+  user presence is not enforced for that key. If the same key appears on
+  several lines, the first matching line decides. As with sshd, whoever can
+  write the key file decides these options, so keep the file only writable by
+  root (see the Security Notice above).
 
 - `verify-required` Require the FIDO user-verification bit (for example, a PIN
   or biometric check) in security-key signatures. This applies to
@@ -196,13 +203,6 @@ includes `command`, `restrict`, `from`, `expiry-time`, `cert-authority`,
 value, or a value-taking option without a value) also causes the line to be
 skipped. The intent is to avoid turning a key that sshd confines into an
 unrestricted `sudo` credential. Empty comma-separated items are tolerated.
-
-Only use `no-touch-required` for keys that were intentionally created without
-touch protection. Once the option is set, pam_rssh logs at debug level that
-user presence is not enforced for that key. If the same key appears on several
-lines, the first matching line decides. As with sshd, whoever can write the
-key file decides these options, so keep the file only writable by root (see
-the Security Notice above).
 
 ## Request Details for the Agent
 
