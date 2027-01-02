@@ -133,7 +133,7 @@ auth sufficient libpam_rssh.so auth_key_file=/etc/authorized_keys/${user}.keys
 
 When `authorized_keys_command` is used, the command must be an absolute path to an executable owned by root and not writable by group or other users. The invoking user's environment is not passed to the command. If `authorized_keys_command_user` is omitted, the command still runs as the user being authenticated (a warning is logged); configure a dedicated unprivileged user such as `nobody`.
 
-`SSH_AUTH_SOCK` is only accepted when it is an absolute Unix socket owned by the invoking user. pam_rssh switches to that user's effective uid for the connection. TCP addresses are only accepted from the administrator-configured `ssh_agent_addr`.
+`SSH_AUTH_SOCK` is only accepted when it is an absolute Unix socket owned by the invoking user. pam_rssh switches its filesystem credential (fsuid on Linux, effective uid elsewhere) to that user for the connection. TCP addresses are only accepted from the administrator-configured `ssh_agent_addr`.
 
 ## Optional Arguments
 

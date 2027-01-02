@@ -7,7 +7,7 @@ use ssh_agent::proto::signature;
 use ssh_agent::proto::{from_bytes, to_bytes, Message};
 
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{Read, Write};
 // use std::mem::size_of;
 use std::net::Shutdown;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -62,26 +62,51 @@ fn validate_env_agent_socket(addr: &str, expected_uid: u32) -> Result<(), ErrTyp
     Ok(())
 }
 
-/// Temporarily changes the effective uid, restoring it when dropped.
-struct EuidGuard {
+/// Temporarily changes the credential used for filesystem access checks,
+/// restoring it when dropped. On Linux this is the (thread-local) fsuid, so it
+/// does not change the effective uid of other threads. Elsewhere it is the
+/// effective uid.
+struct CredentialGuard {
     original: libc::uid_t,
     changed: bool,
 }
 
-impl EuidGuard {
+#[cfg(target_os = "linux")]
+fn current_credential() -> libc::uid_t {
+    // setfsuid(-1) returns the current fsuid without changing it.
+    (unsafe { libc::setfsuid(u32::MAX) }) as libc::uid_t
+}
+
+#[cfg(target_os = "linux")]
+fn set_credential(uid: libc::uid_t) -> bool {
+    unsafe { libc::setfsuid(uid) };
+    current_credential() == uid
+}
+
+#[cfg(not(target_os = "linux"))]
+fn current_credential() -> libc::uid_t {
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_credential(uid: libc::uid_t) -> bool {
+    unsafe { libc::seteuid(uid) == 0 }
+}
+
+impl CredentialGuard {
     fn new(target: libc::uid_t) -> Result<Self, ErrType> {
-        let original = unsafe { libc::geteuid() };
+        let original = current_credential();
         if original == target {
             return Ok(Self {
                 original,
                 changed: false,
             });
         }
-        if unsafe { libc::seteuid(target) } != 0 {
+        if !set_credential(target) {
+            let _ = set_credential(original);
             return Err(RsshErr::AgentCredentialErr(format!(
-                "seteuid({}) failed: {}",
-                target,
-                io::Error::last_os_error()
+                "switching filesystem/effective uid to {} failed",
+                target
             ))
             .into_ptr());
         }
@@ -93,11 +118,10 @@ impl EuidGuard {
 
     fn restore(mut self) -> Result<(), ErrType> {
         if self.changed {
-            if unsafe { libc::seteuid(self.original) } != 0 {
+            if !set_credential(self.original) {
                 return Err(RsshErr::AgentCredentialErr(format!(
-                    "restoring euid {} failed: {}",
-                    self.original,
-                    io::Error::last_os_error()
+                    "restoring filesystem/effective uid {} failed",
+                    self.original
                 ))
                 .into_ptr());
             }
@@ -107,11 +131,14 @@ impl EuidGuard {
     }
 }
 
-impl Drop for EuidGuard {
+impl Drop for CredentialGuard {
     fn drop(&mut self) {
         if self.changed {
-            if unsafe { libc::seteuid(self.original) } != 0 {
-                error!("Failed to restore effective uid {}", self.original);
+            if !set_credential(self.original) {
+                error!(
+                    "Failed to restore filesystem/effective uid {}",
+                    self.original
+                );
             }
         }
     }
@@ -129,7 +156,7 @@ impl<'a> AgentClient<'a> {
     }
 
     /// An agent address from `SSH_AUTH_SOCK`. It must be an absolute Unix
-    /// socket owned by `expected_uid`; the connection is made with that euid.
+    /// socket owned by `expected_uid`; the connection is made with that credential.
     pub fn new_env(addr: &'a str, expected_uid: u32) -> Result<AgentClient<'a>, ErrType> {
         validate_env_agent_socket(addr, expected_uid)?;
         Ok(AgentClient {
@@ -166,7 +193,7 @@ impl<'a> AgentClient<'a> {
             AddressSource::Env { expected_uid } => {
                 validate_env_agent_socket(self.addr, expected_uid)?;
                 let sockaddr = SocketAddr::Unix(PathBuf::from(self.addr));
-                let guard = EuidGuard::new(expected_uid as libc::uid_t)?;
+                let guard = CredentialGuard::new(expected_uid as libc::uid_t)?;
                 let result = Stream::connect(&sockaddr);
                 guard.restore()?;
                 result?
@@ -315,13 +342,13 @@ mod tests {
     }
 
     #[test]
-    fn connects_to_env_socket_and_restores_euid() {
+    fn connects_to_env_socket_and_restores_credential() {
         let (dir, path, _listener) = make_socket("agent_connect");
         let uid = fs::metadata(&path).unwrap().uid();
-        let before = unsafe { libc::geteuid() };
+        let before = current_credential();
         let mut client = AgentClient::new_env(path.to_str().unwrap(), uid).unwrap();
         client.connect().unwrap();
-        assert_eq!(unsafe { libc::geteuid() }, before);
+        assert_eq!(current_credential(), before);
         drop(client);
         fs::remove_dir_all(dir).ok();
     }
@@ -336,7 +363,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn env_connection_drops_euid_and_restores() {
+    fn env_connection_drops_credential_and_restores() {
         use pwd::Passwd;
         use std::ffi::CString;
         use std::os::unix::fs::PermissionsExt;
@@ -359,10 +386,15 @@ mod tests {
             0
         );
 
+        let before = current_credential();
+        let guard = CredentialGuard::new(nobody.uid).unwrap();
+        assert_eq!(current_credential(), nobody.uid);
+        guard.restore().unwrap();
+        assert_eq!(current_credential(), before);
+
         let mut client = AgentClient::new_env(path.to_str().unwrap(), nobody.uid).unwrap();
-        let before = unsafe { libc::geteuid() };
         client.connect().unwrap();
-        assert_eq!(unsafe { libc::geteuid() }, before);
+        assert_eq!(current_credential(), before);
         drop(client);
         fs::remove_dir_all(dir).ok();
     }
