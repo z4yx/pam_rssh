@@ -370,47 +370,21 @@ fn validate_authorized_keys_command(path: &str) -> Result<PathBuf, ErrType> {
     Ok(canonical)
 }
 
-#[cfg(not(target_os = "macos"))]
-fn supplementary_groups(passwd: &Passwd) -> Result<Vec<libc::gid_t>, ErrType> {
-    let cname = CString::new(passwd.name.as_str()).map_err(|_| {
-        RsshErr::CredentialErr(format!("invalid user name `{}`", passwd.name)).into_ptr()
-    })?;
-    let base_gid = passwd.gid as libc::gid_t;
-    let mut ngroups: libc::c_int = 16;
-    loop {
-        let mut groups = vec![0 as libc::gid_t; ngroups as usize];
-        let mut count = ngroups;
-        let ret = unsafe {
-            libc::getgrouplist(cname.as_ptr(), base_gid, groups.as_mut_ptr(), &mut count)
-        };
-        if ret >= 0 {
-            let count = count.max(0) as usize;
-            groups.truncate(count);
-            if !groups.contains(&base_gid) {
-                groups.push(base_gid);
-            }
-            return Ok(groups);
-        }
-        if count <= ngroups || count > 65536 {
-            return Err(RsshErr::CredentialErr(format!(
-                "cannot determine groups for `{}`",
-                passwd.name
-            ))
-            .into_ptr());
-        }
-        ngroups = count;
-    }
-}
-
+// `getgrouplist()` takes gid_t groups everywhere except on macOS, where the
+// libc bindings use c_int for the group IDs.
 #[cfg(target_os = "macos")]
+type GetgrouplistGid = libc::c_int;
+#[cfg(not(target_os = "macos"))]
+type GetgrouplistGid = libc::gid_t;
+
 fn supplementary_groups(passwd: &Passwd) -> Result<Vec<libc::gid_t>, ErrType> {
     let cname = CString::new(passwd.name.as_str()).map_err(|_| {
         RsshErr::CredentialErr(format!("invalid user name `{}`", passwd.name)).into_ptr()
     })?;
-    let base_gid = passwd.gid as libc::c_int;
+    let base_gid = passwd.gid as GetgrouplistGid;
     let mut ngroups: libc::c_int = 16;
     loop {
-        let mut groups = vec![0 as libc::c_int; ngroups as usize];
+        let mut groups = vec![0 as GetgrouplistGid; ngroups as usize];
         let mut count = ngroups;
         let ret = unsafe {
             libc::getgrouplist(cname.as_ptr(), base_gid, groups.as_mut_ptr(), &mut count)
