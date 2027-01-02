@@ -4,25 +4,26 @@ extern crate pam;
 mod auth_keys;
 mod error;
 mod logger;
-mod sign_verify;
-mod ssh_agent_auth;
 mod pam_items;
 mod request;
+mod sign_verify;
+mod ssh_agent_auth;
 
+use libsyslog::{Facility, Logopt};
 use log::*;
 use pam::constants::{PamFlag, PamResultCode, PAM_TEXT_INFO};
 use pam::items::User;
 use pam::module::{PamHandle, PamHooks, PamResult};
-use ssh_agent::proto::KeyTypeEnum;
 use ssh_agent::proto::public_key::PublicKey;
-use libsyslog::{Facility, Logopt};
+use ssh_agent::proto::KeyTypeEnum;
 
-use std::ffi::CStr;
-use std::str::FromStr;
-use pam::conv::Conv;
-use subst::VariableMap;
 use self::error::RsshErr;
 use self::logger::ConsoleLogger;
+use pam::conv::Conv;
+use pwd::Passwd;
+use std::ffi::CStr;
+use std::str::FromStr;
+use subst::VariableMap;
 
 type ErrType = Box<dyn std::error::Error>;
 
@@ -37,7 +38,10 @@ fn is_key_authorized<'a>(
 }
 
 fn get_username_from_pam(pamh: &PamHandle) -> Result<&str, ErrType> {
-    let user_item: User = pamh.get_item().map_err(|_| RsshErr::GetUserErr)?.ok_or(RsshErr::GetUserErr)?;
+    let user_item: User = pamh
+        .get_item()
+        .map_err(|_| RsshErr::GetUserErr)?
+        .ok_or(RsshErr::GetUserErr)?;
     let user = user_item.to_str().map_err(|_| RsshErr::UsernameDecodeErr)?;
     Ok(user)
 }
@@ -62,11 +66,32 @@ fn retrieve_authorized_keys_from_cmd(
     run_as_user: &str,
 ) -> Result<Vec<auth_keys::AuthorizedKey>, ErrType> {
     let auth_user = get_username_from_pam(pamh)?;
-    debug!("Run command `{}` as user `{}`", auth_key_cmd, run_as_user);
-    let content = auth_keys::run_authorized_keys_cmd(&auth_key_cmd,
-        auth_user,
-        if run_as_user.is_empty() { auth_user } else { run_as_user })?;
+    let run_as = if run_as_user.is_empty() {
+        warn!(
+            "authorized_keys_command_user is not set; running authorized_keys_command as the authenticated user `{}`",
+            auth_user
+        );
+        auth_user
+    } else {
+        run_as_user
+    };
+    debug!("Run command `{}` as user `{}`", auth_key_cmd, run_as);
+    let content = auth_keys::run_authorized_keys_cmd(&auth_key_cmd, auth_user, run_as)?;
     auth_keys::parse_content_of_authorized_keys(&content)
+}
+
+/// The uid of the user who invoked the application (PAM_RUSER), falling back
+/// to the real uid. `SSH_AUTH_SOCK` must be owned by this user.
+fn invoking_uid(pam_vars: &pam_items::PamItemsMap) -> Result<u32, ErrType> {
+    if let Some(ruser) = pam_vars.get("ruser") {
+        if !ruser.is_empty() {
+            return match Passwd::from_name(&ruser)? {
+                Some(passwd) => Ok(passwd.uid),
+                None => Err(RsshErr::GetUidErr.into_ptr()),
+            };
+        }
+    }
+    Ok(unsafe { libc::getuid() })
 }
 
 /// What the agent is asked to sign.
@@ -81,14 +106,14 @@ fn authenticate_via_agent(
     agent: &mut ssh_agent_auth::AgentClient,
     pubkey: &PublicKey,
     challenge: &Challenge,
-    require_user_presence: bool,
+    requirements: sign_verify::SignatureRequirements,
 ) -> Result<(), ErrType> {
     let data = match challenge {
         Challenge::Random => sign_verify::gen_challenge()?,
         Challenge::PamSshAgentAuth(req, session_id) => req.signed_data(session_id, pubkey)?,
     };
     let sig = agent.sign_data(&data, pubkey)?;
-    let verified = sign_verify::verify_signature(&data, pubkey, &sig, require_user_presence)?;
+    let verified = sign_verify::verify_signature(&data, pubkey, &sig, requirements)?;
     if verified {
         Ok(())
     } else {
@@ -107,7 +132,7 @@ fn setup_syslog() -> Result<(), ErrType> {
         .facility(SYSLOG_FACILITY)
         .level(log::LevelFilter::Debug)
         .logopt(Logopt::Pid)
-       // .ident("pam_rssh")?
+        // .ident("pam_rssh")?
         .build()
         .init()?;
 
@@ -115,7 +140,6 @@ fn setup_syslog() -> Result<(), ErrType> {
 }
 
 fn setup_logger() {
-
     if let Err(e) = setup_syslog() {
         // Fall back to logging to stdout when the native syslog is unavailable.
         log::set_boxed_logger(Box::new(ConsoleLogger)).ok();
@@ -124,14 +148,16 @@ fn setup_logger() {
     log::set_max_level(log::LevelFilter::Warn)
 }
 
-fn substitute_variables(kv: &Vec<&str>, variables: &pam_items::PamItemsMap) -> Result<String, ErrType> {
-    subst::substitute(kv[1], variables)
-        .or(Err(RsshErr::OptVarErr(kv[0].to_string()).into_ptr()))
+fn substitute_variables(
+    kv: &Vec<&str>,
+    variables: &pam_items::PamItemsMap,
+) -> Result<String, ErrType> {
+    subst::substitute(kv[1], variables).or(Err(RsshErr::OptVarErr(kv[0].to_string()).into_ptr()))
 }
 
 fn non_empty_option_check(kv: &Vec<&str>) -> Result<(), ErrType> {
     if kv.len() == 1 || kv[1].is_empty() {
-        return Err(RsshErr::OptValEmptyErr(kv[0].to_string()).into_ptr())
+        return Err(RsshErr::OptValEmptyErr(kv[0].to_string()).into_ptr());
     }
     Ok(())
 }
@@ -163,7 +189,7 @@ impl PamHooks for PamRssh {
                         non_empty_option_check(&kv)?;
                         match log::Level::from_str(kv[1]) {
                             Ok(level) => log::set_max_level(level.to_level_filter()),
-                            Err(_) => { return Err(RsshErr::InvalidLogLvlErr.into_ptr()) }
+                            Err(_) => return Err(RsshErr::InvalidLogLvlErr.into_ptr()),
                         }
                     }
                     "debug" => log::set_max_level(log::LevelFilter::Debug),
@@ -208,12 +234,12 @@ impl PamHooks for PamRssh {
             }
         }
 
-        let addr_from_env;
+        let mut agent_addr_from_env = false;
         if ssh_agent_addr.is_empty() {
             let agent_addr_os = std::env::var_os("SSH_AUTH_SOCK");
             if let Some(a) = agent_addr_os {
-                addr_from_env = a;
-                ssh_agent_addr = addr_from_env.to_str().unwrap_or("").to_string();
+                agent_addr_from_env = true;
+                ssh_agent_addr = a.to_str().unwrap_or("").to_string();
             }
             debug!("SSH-Agent address: {}", ssh_agent_addr);
             if ssh_agent_addr.is_empty() {
@@ -225,24 +251,32 @@ impl PamHooks for PamRssh {
         let authorized_keys_result = if authorized_keys_command.is_empty() {
             read_authorized_keys(pamh, &auth_key_file)
         } else {
-            retrieve_authorized_keys_from_cmd(pamh, &authorized_keys_command, &authorized_keys_command_user)
+            retrieve_authorized_keys_from_cmd(
+                pamh,
+                &authorized_keys_command,
+                &authorized_keys_command_user,
+            )
         };
         let authorized_keys = match authorized_keys_result {
             Ok(u) => {
                 info!("Got {} entries from authorized_keys", u.len());
                 u
-            },
+            }
             Err(e) => {
                 error!("read_authorized_keys: {}", e);
                 return PamResultCode::PAM_CRED_INSUFFICIENT;
             }
         };
-        
+
         let challenge = if request_challenge {
             // One request for every key tried, as pam_ssh_agent_auth does.
             let built = || -> Result<Challenge, ErrType> {
                 let user = get_username_from_pam(pamh)?;
-                let req = request::Request::collect(user, pam_vars.get("ruser"), pam_vars.get("service"))?;
+                let req = request::Request::collect(
+                    user,
+                    pam_vars.get("ruser"),
+                    pam_vars.get("service"),
+                )?;
                 let session_id = req.session_id(&sign_verify::gen_challenge()?)?;
                 Ok(Challenge::PamSshAgentAuth(req, session_id))
             };
@@ -272,7 +306,24 @@ impl PamHooks for PamRssh {
             Ok(())
         };
 
-        let mut agent = ssh_agent_auth::AgentClient::new(ssh_agent_addr.as_str());
+        let mut agent = if agent_addr_from_env {
+            let expected_uid = match invoking_uid(&pam_vars) {
+                Ok(uid) => uid,
+                Err(e) => {
+                    error!("Cannot determine the owner of SSH_AUTH_SOCK: {}", e);
+                    return PamResultCode::PAM_AUTHINFO_UNAVAIL;
+                }
+            };
+            match ssh_agent_auth::AgentClient::new_env(ssh_agent_addr.as_str(), expected_uid) {
+                Ok(agent) => agent,
+                Err(e) => {
+                    error!("Refusing SSH_AUTH_SOCK: {}", e);
+                    return PamResultCode::PAM_AUTHINFO_UNAVAIL;
+                }
+            }
+        } else {
+            ssh_agent_auth::AgentClient::new_admin(ssh_agent_addr.as_str())
+        };
         let result = agent.list_identities().map(|client_keys| {
             debug!("SSH-Agent reports {} keys", client_keys.len());
             for (i, key) in client_keys.iter().enumerate() {
@@ -290,10 +341,20 @@ impl PamHooks for PamRssh {
                         i
                     );
                 }
+                if authorized.verify_required {
+                    debug!(
+                        "Key[{}] has verify-required set: user verification is required",
+                        i
+                    );
+                }
                 if let Err(e) = send_prompt() {
                     warn!("Key[{}]: {}: {:?}", i, RsshErr::SendPromptErr, e);
                 }
-                match authenticate_via_agent(&mut agent, &key, &challenge, authorized.requires_user_presence()) {
+                let requirements = sign_verify::SignatureRequirements {
+                    user_presence: authorized.requires_user_presence(),
+                    user_verification: authorized.requires_user_verification(),
+                };
+                match authenticate_via_agent(&mut agent, &key, &challenge, requirements) {
                     Ok(_) => {
                         info!("Successful authentication");
                         return true;
@@ -346,7 +407,7 @@ mod tests {
         init_log();
         enable_debug_log();
         let sock = std::env::var("SSH_AUTH_SOCK").unwrap();
-        let mut agent = AgentClient::new(&sock);
+        let mut agent = AgentClient::new_env(&sock, unsafe { libc::getuid() }).unwrap();
         let result = agent.list_identities();
         debug!("result={:?}", result);
         assert!(result.is_ok());
@@ -362,7 +423,7 @@ mod tests {
         init_log();
         enable_debug_log();
         let sock = std::env::var("SSH_AUTH_SOCK").unwrap();
-        let mut agent = AgentClient::new(&sock);
+        let mut agent = AgentClient::new_env(&sock, unsafe { libc::getuid() }).unwrap();
         let result = agent.list_identities();
         debug!("result={:?}", result);
         assert!(result.is_ok());
@@ -374,7 +435,15 @@ mod tests {
             debug!("sig_ret={:?}", sig_ret);
             assert!(sig_ret.is_ok());
             let sig = sig_ret.unwrap();
-            let verify_ret = super::sign_verify::verify_signature(&data, &item, &sig, true);
+            let verify_ret = super::sign_verify::verify_signature(
+                &data,
+                &item,
+                &sig,
+                super::sign_verify::SignatureRequirements {
+                    user_presence: true,
+                    user_verification: false,
+                },
+            );
             debug!("verify_ret={:?}", verify_ret);
             assert!(verify_ret.is_ok());
             assert!(verify_ret.unwrap());
@@ -385,14 +454,22 @@ mod tests {
     fn sshagent_more_auth() {
         init_log();
         let sock = std::env::var("SSH_AUTH_SOCK").unwrap();
-        let mut agent = AgentClient::new(&sock);
+        let mut agent = AgentClient::new_env(&sock, unsafe { libc::getuid() }).unwrap();
         let result = agent.list_identities();
         assert!(result.is_ok());
         let keys = result.unwrap();
         assert!(keys.len() > 0);
         for _ in 0..1000 {
             for item in &keys {
-                let auth_ret = super::authenticate_via_agent(&mut agent, &item, &super::Challenge::Random, true);
+                let auth_ret = super::authenticate_via_agent(
+                    &mut agent,
+                    &item,
+                    &super::Challenge::Random,
+                    super::sign_verify::SignatureRequirements {
+                        user_presence: true,
+                        user_verification: false,
+                    },
+                );
                 assert!(auth_ret.is_ok());
             }
         }
@@ -416,8 +493,17 @@ mod tests {
         assert!(!found.no_touch_required);
         assert!(found.requires_user_presence());
 
+        let verify_content = "verify-required ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUV\n";
+        let verify_entries =
+            super::auth_keys::parse_content_of_authorized_keys(&verify_content.to_string())
+                .unwrap();
+        assert_eq!(verify_entries.len(), 1);
+        assert!(verify_entries[0].verify_required);
+        assert!(verify_entries[0].requires_user_verification());
+
         // A key that is not listed is rejected.
-        let other = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUX\n";
+        let other =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILNwZPJqdxsO6ahniFpVqNbT9ACXHSDpF5XLkrRU9dUX\n";
         let other = super::auth_keys::parse_content_of_authorized_keys(&other.to_string()).unwrap();
         assert!(super::is_key_authorized(&other[0].pubkey, &entries).is_none());
     }
@@ -426,14 +512,24 @@ mod tests {
     fn sshagent_request_auth() {
         init_log();
         let sock = std::env::var("SSH_AUTH_SOCK").unwrap();
-        let mut agent = AgentClient::new(&sock);
+        let mut agent = AgentClient::new_env(&sock, unsafe { libc::getuid() }).unwrap();
         let keys = agent.list_identities().unwrap();
         assert!(keys.len() > 0);
         let req = super::request::Request::collect("root", None, Some("sudo".to_string())).unwrap();
-        let session_id = req.session_id(&super::sign_verify::gen_challenge().unwrap()).unwrap();
+        let session_id = req
+            .session_id(&super::sign_verify::gen_challenge().unwrap())
+            .unwrap();
         let challenge = super::Challenge::PamSshAgentAuth(req, session_id);
         for item in &keys {
-            let auth_ret = super::authenticate_via_agent(&mut agent, &item, &challenge, true);
+            let auth_ret = super::authenticate_via_agent(
+                &mut agent,
+                &item,
+                &challenge,
+                super::sign_verify::SignatureRequirements {
+                    user_presence: true,
+                    user_verification: false,
+                },
+            );
             assert!(auth_ret.is_ok());
         }
     }

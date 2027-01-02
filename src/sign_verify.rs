@@ -4,12 +4,21 @@ use openssl::hash::MessageDigest;
 use openssl::nid::Nid;
 use openssl::pkey::{PKey, Public};
 use ssh_agent::proto;
-use ssh_agent::proto::public_key::PublicKey;
 use ssh_agent::proto::from_bytes;
+use ssh_agent::proto::public_key::PublicKey;
 
 use super::error::RsshErr;
 
 type ErrType = Box<dyn std::error::Error>;
+
+/// The signature properties required by the matching `authorized_keys` entry.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SignatureRequirements {
+    /// Require the security-key user-presence bit (unless `no-touch-required`).
+    pub user_presence: bool,
+    /// Require the security-key user-verification bit (`verify-required`).
+    pub user_verification: bool,
+}
 
 trait ToOpensslKey {
     type OpensslKeyResult;
@@ -139,7 +148,7 @@ fn preprocess_content_and_sig(
     msg: &[u8],
     ssh_sig: &[u8],
     pubkey: &PublicKey,
-    require_user_presence: bool,
+    requirements: SignatureRequirements,
 ) -> Result<(Vec<u8>, Vec<u8>), ErrType> {
     use byteorder::{BigEndian, WriteBytesExt};
     use openssl::sha::sha256;
@@ -150,14 +159,20 @@ fn preprocess_content_and_sig(
             let app = match pubkey {
                 PublicKey::SkEcDsa(k) => &k.application,
                 PublicKey::SkEd25519(k) => &k.application,
-                _ => panic!()
+                _ => panic!(),
             };
             // Bit 0 of the flags byte is the U2F "user presence" bit. Without
             // it the key signed without a touch, so refuse the signature
             // unless the matching authorized_keys entry carries the
             // `no-touch-required` option.
-            if require_user_presence && sig.flags & 0x01 == 0 {
+            if requirements.user_presence && sig.flags & 0x01 == 0 {
                 error!("user presence missing in security-key signature");
+                return Err(RsshErr::InvalidSigErr.into_ptr());
+            }
+            // Bit 2 is the FIDO "user verification" bit (for example a PIN).
+            // Enforce it when the authorized_keys entry says verify-required.
+            if requirements.user_verification && sig.flags & 0x04 == 0 {
+                error!("user verification missing in security-key signature");
                 return Err(RsshErr::InvalidSigErr.into_ptr());
             }
             let mut new_msg = Vec::with_capacity(32 + 1 + 4 + 32);
@@ -227,7 +242,8 @@ fn verify_mldsa44_ed25519(msg: &[u8], pk: &[u8], sig: &[u8]) -> Result<bool, Err
     debug!("    ML-DSA-44 part valid: {}", mldsa_ok);
 
     let ed25519 = PKey::public_key_from_raw_bytes(ed25519_pk, Id::ED25519)?;
-    let ed25519_ok = Verifier::new_without_digest(&ed25519)?.verify_oneshot(ed25519_sig, &m_prime)?;
+    let ed25519_ok =
+        Verifier::new_without_digest(&ed25519)?.verify_oneshot(ed25519_sig, &m_prime)?;
     debug!("    Ed25519 part valid: {}", ed25519_ok);
 
     Ok(mldsa_ok && ed25519_ok)
@@ -244,7 +260,7 @@ pub fn verify_signature(
     raw_content: &[u8],
     pubkey: &PublicKey,
     ssh_signature: &[u8],
-    require_user_presence: bool,
+    requirements: SignatureRequirements,
 ) -> Result<bool, ErrType> {
     use openssl::sign::Verifier;
 
@@ -258,7 +274,7 @@ pub fn verify_signature(
     }
 
     let (content, signature) =
-        preprocess_content_and_sig(raw_content, ssh_signature, pubkey, require_user_presence)?;
+        preprocess_content_and_sig(raw_content, ssh_signature, pubkey, requirements)?;
     let (pkey, digest) = pubkey.to_pkey()?;
     let mut verifier = digest.map_or(Verifier::new_without_digest(&pkey), |d| {
         Verifier::new(d, &pkey)
@@ -328,11 +344,47 @@ fn rejects_missing_user_presence() {
     };
 
     // User presence bit clear: rejected, even with the verified bit set.
-    assert!(preprocess_content_and_sig(b"msg", &sk_sig(0x00), &sk_key, true).is_err());
-    assert!(preprocess_content_and_sig(b"msg", &sk_sig(0x04), &sk_key, true).is_err());
+    assert!(preprocess_content_and_sig(
+        b"msg",
+        &sk_sig(0x00),
+        &sk_key,
+        SignatureRequirements {
+            user_presence: true,
+            user_verification: false
+        }
+    )
+    .is_err());
+    assert!(preprocess_content_and_sig(
+        b"msg",
+        &sk_sig(0x04),
+        &sk_key,
+        SignatureRequirements {
+            user_presence: true,
+            user_verification: false
+        }
+    )
+    .is_err());
     // User presence bit set: accepted.
-    assert!(preprocess_content_and_sig(b"msg", &sk_sig(0x01), &sk_key, true).is_ok());
-    assert!(preprocess_content_and_sig(b"msg", &sk_sig(0x05), &sk_key, true).is_ok());
+    assert!(preprocess_content_and_sig(
+        b"msg",
+        &sk_sig(0x01),
+        &sk_key,
+        SignatureRequirements {
+            user_presence: true,
+            user_verification: false
+        }
+    )
+    .is_ok());
+    assert!(preprocess_content_and_sig(
+        b"msg",
+        &sk_sig(0x05),
+        &sk_key,
+        SignatureRequirements {
+            user_presence: true,
+            user_verification: false
+        }
+    )
+    .is_ok());
 
     // A non-security-key signature has no flags byte and is unchanged.
     let plain_key = PublicKey::Ed25519(Ed25519PublicKey { enc_a: vec![0; 32] });
@@ -341,7 +393,16 @@ fn rejects_missing_user_presence() {
         blob: vec![0; 64],
     })
     .unwrap();
-    let (msg, sig) = preprocess_content_and_sig(b"msg", &plain_sig, &plain_key, true).unwrap();
+    let (msg, sig) = preprocess_content_and_sig(
+        b"msg",
+        &plain_sig,
+        &plain_key,
+        SignatureRequirements {
+            user_presence: true,
+            user_verification: false,
+        },
+    )
+    .unwrap();
     assert_eq!(msg, b"msg".to_vec());
     assert_eq!(sig, vec![0; 64]);
 }
@@ -388,10 +449,21 @@ fn accepts_touchless_signature_when_not_required() {
     // `no-touch-required` on the authorized_keys entry: the presence bit is
     // no longer enforced, and the flags byte still reaches the U2F message.
     for flags in [0x00u8, 0x01, 0x04, 0x05] {
-        let (msg, _) = preprocess_content_and_sig(b"msg", &ed_sig(flags), &ed_key, false).unwrap();
+        let (msg, _) = preprocess_content_and_sig(
+            b"msg",
+            &ed_sig(flags),
+            &ed_key,
+            SignatureRequirements::default(),
+        )
+        .unwrap();
         assert_eq!(msg[32], flags);
-        let (msg, _) =
-            preprocess_content_and_sig(b"msg", &ecdsa_sig(flags), &ecdsa_key, false).unwrap();
+        let (msg, _) = preprocess_content_and_sig(
+            b"msg",
+            &ecdsa_sig(flags),
+            &ecdsa_key,
+            SignatureRequirements::default(),
+        )
+        .unwrap();
         assert_eq!(msg[32], flags);
     }
 }
@@ -425,11 +497,47 @@ fn rejects_missing_user_presence_ecdsa() {
     };
 
     // User presence bit clear: rejected, even with the verified bit set.
-    assert!(preprocess_content_and_sig(b"msg", &sk_sig(0x00), &sk_key, true).is_err());
-    assert!(preprocess_content_and_sig(b"msg", &sk_sig(0x04), &sk_key, true).is_err());
+    assert!(preprocess_content_and_sig(
+        b"msg",
+        &sk_sig(0x00),
+        &sk_key,
+        SignatureRequirements {
+            user_presence: true,
+            user_verification: false
+        }
+    )
+    .is_err());
+    assert!(preprocess_content_and_sig(
+        b"msg",
+        &sk_sig(0x04),
+        &sk_key,
+        SignatureRequirements {
+            user_presence: true,
+            user_verification: false
+        }
+    )
+    .is_err());
     // User presence bit set: accepted.
-    assert!(preprocess_content_and_sig(b"msg", &sk_sig(0x01), &sk_key, true).is_ok());
-    assert!(preprocess_content_and_sig(b"msg", &sk_sig(0x05), &sk_key, true).is_ok());
+    assert!(preprocess_content_and_sig(
+        b"msg",
+        &sk_sig(0x01),
+        &sk_key,
+        SignatureRequirements {
+            user_presence: true,
+            user_verification: false
+        }
+    )
+    .is_ok());
+    assert!(preprocess_content_and_sig(
+        b"msg",
+        &sk_sig(0x05),
+        &sk_key,
+        SignatureRequirements {
+            user_presence: true,
+            user_verification: false
+        }
+    )
+    .is_ok());
 }
 
 /// Parses the ML-DSA test key and its signature, made by OpenSSH 10.6's
@@ -472,7 +580,15 @@ fn verifies_mldsa44_ed25519_signature() {
 
     let (key, sig) = mldsa_test_vector();
     let verify = |msg: &[u8], sig: &proto::Signature| {
-        verify_signature(msg, &key, &to_bytes(sig).unwrap(), true)
+        verify_signature(
+            msg,
+            &key,
+            &to_bytes(sig).unwrap(),
+            SignatureRequirements {
+                user_presence: true,
+                user_verification: false,
+            },
+        )
     };
 
     assert!(verify(MLDSA_TEST_MSG, &sig).unwrap());
@@ -482,7 +598,11 @@ fn verifies_mldsa44_ed25519_signature() {
     for at in [10, 2420 + 10] {
         let mut bad = sig.clone();
         bad.blob[at] ^= 1;
-        assert!(!verify(MLDSA_TEST_MSG, &bad).unwrap(), "byte {} changed", at);
+        assert!(
+            !verify(MLDSA_TEST_MSG, &bad).unwrap(),
+            "byte {} changed",
+            at
+        );
     }
 
     let mut renamed = sig.clone();
@@ -505,7 +625,16 @@ fn rejects_malformed_mldsa44_ed25519() {
     // Bytes after the signature blob.
     let mut trailing = to_bytes(&sig).unwrap();
     trailing.push(0);
-    assert!(verify_signature(msg, &key, &trailing, true).is_err());
+    assert!(verify_signature(
+        msg,
+        &key,
+        &trailing,
+        SignatureRequirements {
+            user_presence: true,
+            user_verification: false
+        }
+    )
+    .is_err());
 
     // A public key one byte short.
     let short_key = match &key {
@@ -514,7 +643,16 @@ fn rejects_malformed_mldsa44_ed25519() {
         }),
         _ => unreachable!(),
     };
-    assert!(verify_signature(msg, &short_key, &to_bytes(&sig).unwrap(), true).is_err());
+    assert!(verify_signature(
+        msg,
+        &short_key,
+        &to_bytes(&sig).unwrap(),
+        SignatureRequirements {
+            user_presence: true,
+            user_verification: false
+        }
+    )
+    .is_err());
 }
 
 #[test]
@@ -524,5 +662,79 @@ fn refuses_mldsa44_ed25519_without_mldsa() {
 
     let (key, sig) = mldsa_test_vector();
     let msg = b"pam_rssh ML-DSA test";
-    assert!(verify_signature(msg, &key, &to_bytes(&sig).unwrap(), true).is_err());
+    assert!(verify_signature(
+        msg,
+        &key,
+        &to_bytes(&sig).unwrap(),
+        SignatureRequirements {
+            user_presence: true,
+            user_verification: false
+        }
+    )
+    .is_err());
+}
+
+#[test]
+fn requires_user_verification() {
+    use ssh_agent::proto::public_key::SkEd25519PublicKey;
+    use ssh_agent::proto::to_bytes;
+
+    let sk_key = PublicKey::SkEd25519(SkEd25519PublicKey {
+        enc_a: vec![0; 32],
+        application: "ssh:".to_string(),
+    });
+    let sk_sig = |flags: u8| {
+        to_bytes(&proto::SkSignature {
+            algorithm: "sk-ssh-ed25519@openssh.com".to_string(),
+            blob: vec![0; 64],
+            flags,
+            counter: 1,
+        })
+        .unwrap()
+    };
+    let req = |user_presence: bool, user_verification: bool| SignatureRequirements {
+        user_presence,
+        user_verification,
+    };
+
+    // verify-required without no-touch-required: UV and presence are required.
+    for flags in [0x00u8, 0x01, 0x04] {
+        assert!(
+            preprocess_content_and_sig(b"msg", &sk_sig(flags), &sk_key, req(true, true)).is_err()
+        );
+    }
+    for flags in [0x05u8] {
+        assert!(
+            preprocess_content_and_sig(b"msg", &sk_sig(flags), &sk_key, req(true, true)).is_ok()
+        );
+    }
+
+    // no-touch-required + verify-required: UV is required, presence is not.
+    for flags in [0x00u8, 0x01] {
+        assert!(
+            preprocess_content_and_sig(b"msg", &sk_sig(flags), &sk_key, req(false, true)).is_err()
+        );
+    }
+    for flags in [0x04u8, 0x05] {
+        assert!(
+            preprocess_content_and_sig(b"msg", &sk_sig(flags), &sk_key, req(false, true)).is_ok()
+        );
+    }
+
+    // Without verify-required, the UV bit is not required.
+    for flags in [0x00u8, 0x01, 0x04, 0x05] {
+        assert!(
+            preprocess_content_and_sig(b"msg", &sk_sig(flags), &sk_key, req(false, false)).is_ok()
+        );
+    }
+
+    // verify-required only applies to security keys; a plain key has no flags.
+    use ssh_agent::proto::public_key::Ed25519PublicKey;
+    let plain_key = PublicKey::Ed25519(Ed25519PublicKey { enc_a: vec![0; 32] });
+    let plain_sig = to_bytes(&proto::Signature {
+        algorithm: "ssh-ed25519".to_string(),
+        blob: vec![0; 64],
+    })
+    .unwrap();
+    assert!(preprocess_content_and_sig(b"msg", &plain_sig, &plain_key, req(true, true)).is_ok());
 }

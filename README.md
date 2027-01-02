@@ -131,16 +131,20 @@ To mitigate this risk, you may configure the `auth_key_file` to a file only writ
 auth sufficient libpam_rssh.so auth_key_file=/etc/authorized_keys/${user}.keys
 ```
 
+When `authorized_keys_command` is used, the command must be an absolute path to an executable owned by root and not writable by group or other users. The invoking user's environment is not passed to the command. If `authorized_keys_command_user` is omitted, the command still runs as the user being authenticated (a warning is logged); configure a dedicated unprivileged user such as `nobody`.
+
+`SSH_AUTH_SOCK` is only accepted when it is an absolute Unix socket owned by the invoking user. pam_rssh switches to that user's effective uid for the connection. TCP addresses are only accepted from the administrator-configured `ssh_agent_addr`.
+
 ## Optional Arguments
 
 The following arguments are supported:
 
 - `loglevel=<off|error|warn|info|debug|trace>` Select the level of messages logged to syslog. Defaults to `warn`.
 - `debug` Equivalent to `loglevel=debug`. 
-- `ssh_agent_addr=<IP:port or UNIX domain address>` The address of ssh-agent. Defaults to the value of `SSH_AUTH_SOCK` environment variable, which is set by ssh automatically.
+- `ssh_agent_addr=<IP:port or UNIX domain address>` The address of ssh-agent, configured by the administrator and trusted as-is. If omitted, the value of `SSH_AUTH_SOCK` is used; that address must be an absolute Unix socket owned by the invoking user (see the Security Notice).
 - `auth_key_file=<Path to authorized_keys>` Public keys allowed for user authentication. Defaults to `<home>/.ssh/authorized_keys`. `<home>` is read from system configuration, usually it expands to `/home/<username>`.
-- `authorized_keys_command=<Path to command>` A command to generate the authorized_keys. It takes a single argument, the username of the user being authenticated. The standard output of this command will be parsed as authorized_keys. The `auth_key_file` will be ignored if you specify this argument.
-- `authorized_keys_command_user=<Username>` The `authorized_keys_command` will be run as the user specified here. If this argument is omitted, the `authorized_keys_command` will be run as the user being authenticated.
+- `authorized_keys_command=<Path to command>` A command to generate the authorized_keys. It must be an absolute path to an executable owned by root and not writable by group or others. It takes a single argument, the username of the user being authenticated. The standard output of this command will be parsed as authorized_keys. The command is started with a cleared environment and a fixed `PATH`. The `auth_key_file` will be ignored if you specify this argument.
+- `authorized_keys_command_user=<Username>` The `authorized_keys_command` will be run as the user specified here. If this argument is omitted, the `authorized_keys_command` will be run as the user being authenticated and a warning is logged; using a dedicated unprivileged user is recommended.
 - `cue` Enable device interaction prompt. When enabled, displays a message reminding the user to touch their device during authentication.
 - `[cue_prompt=<message>]` Set custom prompt message for device interaction. Default: "Please touch the device". Use square brackets to include spaces in the message.
 - `challenge=<random|pam_ssh_agent_auth>` What the ssh-agent is asked to sign. Defaults to `random`, 32 random bytes. `pam_ssh_agent_auth` sends the details of the request instead; see [Request Details for the Agent](#request-details-for-the-agent).
@@ -155,8 +159,8 @@ auth sufficient libpam_rssh.so debug authorized_keys_command=/usr/bin/sss_ssh_au
 
 The key file (`auth_key_file` or the output of `authorized_keys_command`) uses
 the OpenSSH `authorized_keys` format, so options may precede the key on the
-same line. Unknown options are ignored as before; the following one changes
-how a signature is verified:
+same line. Option names are matched case-insensitively. The following options
+change how a signature is verified:
 
 - `no-touch-required` Accept a security-key signature whose FIDO user-presence
   bit is clear, i.e. a key created with `ssh-keygen -O no-touch-required` and
@@ -167,15 +171,37 @@ how a signature is verified:
   signature is rejected and an error mentioning the missing user presence is
   logged. This keeps the touch as the human-presence step of the authentication.
 
+- `verify-required` Require the FIDO user-verification bit (for example, a PIN
+  or biometric check) in security-key signatures. This applies to
+  `sk-ssh-ed25519@openssh.com` and `sk-ecdsa-sha2-nistp256@openssh.com` keys;
+  other key types are unaffected. It can be combined with
+  `no-touch-required`.
+
 ```
+# allow signing without a touch
 no-touch-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIBRogHNAvK4P9f8EKulnxrF8SfKIdqNrIleHdj0wvAU5AAAADXNzaDpUb3VjaE9ubHk= user@host
+# require user verification, but allow signing without a touch
+verify-required,no-touch-required sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIBRogHNAvK4P9f8EKulnxrF8SfKIdqNrIleHdj0wvAU5AAAADXNzaDpUb3VjaE9ubHk= user@host
 ```
 
-Only use this for keys that were intentionally created without touch
-protection. Once the option is set, pam_rssh logs at debug level that user
-presence is not enforced for that key. If the same key appears on several
+The following options only control sshd session features and are recognized
+but ignored for pam_rssh authentication: `no-pty`, `pty`,
+`no-port-forwarding`, `port-forwarding`, `no-agent-forwarding`,
+`agent-forwarding`, `no-X11-forwarding`, `X11-forwarding`, `no-user-rc`,
+`user-rc`, `permitopen`, `permitlisten`, `tunnel` and `environment`.
+
+Any other option causes the whole line to be skipped with a warning. This
+includes `command`, `restrict`, `from`, `expiry-time`, `cert-authority`,
+`principals` and any unknown option. A clearly malformed option (a flag with a
+value, or a value-taking option without a value) also causes the line to be
+skipped. The intent is to avoid turning a key that sshd confines into an
+unrestricted `sudo` credential. Empty comma-separated items are tolerated.
+
+Only use `no-touch-required` for keys that were intentionally created without
+touch protection. Once the option is set, pam_rssh logs at debug level that
+user presence is not enforced for that key. If the same key appears on several
 lines, the first matching line decides. As with sshd, whoever can write the
-key file decides this option, so keep the file only writable by root (see
+key file decides these options, so keep the file only writable by root (see
 the Security Notice above).
 
 ## Request Details for the Agent
