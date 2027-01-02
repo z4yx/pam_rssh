@@ -35,6 +35,7 @@ pub enum RsshErr {
     SendPromptErr,
     CmdlineTooLongErr(usize),
     ChallengeErr(String),
+    CueStyleErr(String),
 }
 
 impl RsshErr {
@@ -99,6 +100,7 @@ impl Display for RsshErr {
                 len
             ),
             RsshErr::ChallengeErr(name) => format!("Unknown challenge `{}`", name),
+            RsshErr::CueStyleErr(name) => format!("Unknown cue style `{}`", name),
         };
         f.write_str(&msg)
     }

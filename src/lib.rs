@@ -11,7 +11,7 @@ mod ssh_agent_auth;
 
 use libsyslog::{Facility, Logopt};
 use log::*;
-use pam::constants::{PamFlag, PamResultCode, PAM_TEXT_INFO};
+use pam::constants::{PamFlag, PamMessageStyle, PamResultCode, PAM_ERROR_MSG, PAM_TEXT_INFO};
 use pam::items::User;
 use pam::module::{PamHandle, PamHooks, PamResult};
 use ssh_agent::proto::public_key::PublicKey;
@@ -26,6 +26,34 @@ use std::str::FromStr;
 use subst::VariableMap;
 
 type ErrType = Box<dyn std::error::Error>;
+
+/// How the touch cue is sent through the PAM conversation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CueStyle {
+    /// `PAM_TEXT_INFO`: sudo writes this to stdout when there is no terminal,
+    /// where it can be buffered and end up in the command's output.
+    InfoMsg,
+    /// `PAM_ERROR_MSG`: sudo writes this to stderr when there is no terminal,
+    /// keeping the command's stdout clean.
+    ErrorMsg,
+}
+
+impl CueStyle {
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "info_msg" => Some(CueStyle::InfoMsg),
+            "error_msg" => Some(CueStyle::ErrorMsg),
+            _ => None,
+        }
+    }
+
+    fn message_style(self) -> PamMessageStyle {
+        match self {
+            CueStyle::InfoMsg => PAM_TEXT_INFO,
+            CueStyle::ErrorMsg => PAM_ERROR_MSG,
+        }
+    }
+}
 
 struct PamRssh;
 pam_hooks!(PamRssh);
@@ -174,7 +202,7 @@ impl PamHooks for PamRssh {
         let mut auth_key_file = String::new();
         let mut authorized_keys_command = String::new();
         let mut authorized_keys_command_user = String::new();
-        let mut cue = false;
+        let mut cue: Option<CueStyle> = None;
         let mut request_challenge = false;
         let mut cue_prompt = "Please touch the device.".to_string();
         for carg in args {
@@ -209,7 +237,21 @@ impl PamHooks for PamRssh {
                         non_empty_option_check(&kv)?;
                         authorized_keys_command_user = substitute_variables(&kv, &pam_vars)?;
                     }
-                    "cue" => cue = true,
+                    "cue" => {
+                        cue = Some(if kv.len() == 1 {
+                            CueStyle::ErrorMsg
+                        } else {
+                            non_empty_option_check(&kv)?;
+                            match CueStyle::parse(kv[1]) {
+                                Some(style) => style,
+                                None => {
+                                    return Err(
+                                        RsshErr::CueStyleErr(kv[1].to_string()).into_ptr()
+                                    )
+                                }
+                            }
+                        });
+                    }
                     "cue_prompt" => {
                         non_empty_option_check(&kv)?;
                         cue_prompt = substitute_variables(&kv, &pam_vars)?;
@@ -295,13 +337,15 @@ impl PamHooks for PamRssh {
         // authorized key, and absent-token keys would each prompt otherwise.
         let cue_sent = std::cell::Cell::new(false);
         let send_prompt = || -> PamResult<()> {
-            if cue && !cue_sent.get() {
-                debug!("Sending touch cue: {:?}", cue_prompt);
-                pamh.get_item::<Conv>()?
-                    .ok_or(PamResultCode::PAM_BUF_ERR)?
-                    .send(PAM_TEXT_INFO, &cue_prompt)?;
-                cue_sent.set(true);
-                debug!("Touch cue sent");
+            if let Some(style) = cue {
+                if !cue_sent.get() {
+                    debug!("Sending touch cue ({:?}): {:?}", style, cue_prompt);
+                    pamh.get_item::<Conv>()?
+                        .ok_or(PamResultCode::PAM_BUF_ERR)?
+                        .send(style.message_style(), &cue_prompt)?;
+                    cue_sent.set(true);
+                    debug!("Touch cue sent");
+                }
             }
             Ok(())
         };
@@ -365,7 +409,7 @@ impl PamHooks for PamRssh {
                     }
                 }
             }
-            if cue && !cue_sent.get() {
+            if cue.is_some() && !cue_sent.get() {
                 debug!("No authorized key matched; the touch cue was not sent");
             }
             warn!("None of these keys passed authentication");
@@ -532,5 +576,25 @@ mod tests {
             );
             assert!(auth_ret.is_ok());
         }
+    }
+
+    #[test]
+    fn cue_style_parsing() {
+        use pam::constants::{PAM_ERROR_MSG, PAM_TEXT_INFO};
+        assert_eq!(
+            super::CueStyle::parse("error_msg"),
+            Some(super::CueStyle::ErrorMsg)
+        );
+        assert_eq!(
+            super::CueStyle::parse("info_msg"),
+            Some(super::CueStyle::InfoMsg)
+        );
+        assert_eq!(super::CueStyle::parse(""), None);
+        assert_eq!(super::CueStyle::parse("error"), None);
+        assert_eq!(
+            super::CueStyle::ErrorMsg.message_style(),
+            PAM_ERROR_MSG
+        );
+        assert_eq!(super::CueStyle::InfoMsg.message_style(), PAM_TEXT_INFO);
     }
 }
